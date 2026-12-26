@@ -1,0 +1,18 @@
+# Every setting. Only `functions` is needed; the other values shown are the defaults, except where
+# noted. `${NAME}` is replaced by an environment variable and `${file:/path}` by a file's contents.
+server:
+  listen: 127.0.0.1:8090        # default 0.0.0.0:8090
+  max_request_size: 64KiB
+  max_response_size: 1MiB
+  max_concurrency: 16           # calls at once, all functions together; more get 429
+  # auth: { token: "${ROUNDHOUSE_TOKEN}" }  # default none; callers send it as Roundhouse-Token
+storage:
+  path: ./target/storage        # default /var/lib/roundhouse; keeps compiled functions
+defaults:                       # for each function that does not set its own
+  timeout: 3s                   # one call
+  memory: 64MiB                 # one call
+functions:
+  order-total:
+    runtime: wasm
+    component: ./examples/order-total/target/wasm32-wasip2/release/order-total.wasm
+    # env: { CURRENCY: EUR }    # all that the function sees of the environment

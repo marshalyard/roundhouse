@@ -1,0 +1,39 @@
+[package]
+name = "roundhouse"
+# A placeholder: the version is the git tag.
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Runs functions on any runtime, starting with WebAssembly."
+repository = "https://github.com/marshalyard/roundhouse"
+readme = "README.md"
+keywords = ["cloudevents", "functions", "webassembly"]
+publish = false
+
+[dependencies]
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+wasmtime = { version = "48", default-features = false, features = ["async", "component-model", "cranelift", "parallel-compilation", "pooling-allocator", "runtime", "std"] }
+wasmtime-wasi = { version = "48", default-features = false, features = ["p2"] }
+# Without `default-send-request`, so that nothing can be sent unless this crate does it.
+wasmtime-wasi-http = { version = "48", default-features = false, features = ["p2"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+# Compiling a function is far too slow in the tests without this.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[workspace]
+exclude = ["examples/order-total", "tests/function", "tests/silent"]

@@ -1,0 +1,16 @@
+name: Release
+
+# Every merge into main is tagged (ADR 8). There is no image or binary to publish yet.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Tag
+    permissions:
+      contents: write
+    uses: marshalyard/.github/.github/workflows/tag.yml@main

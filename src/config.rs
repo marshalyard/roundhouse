@@ -1,0 +1,353 @@
+//! Loading and validating the config file.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub server: Server,
+    /// Where compiled functions are kept.
+    pub storage: PathBuf,
+    pub functions: BTreeMap<String, Function>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Server {
+    pub listen: std::net::SocketAddr,
+    pub max_request_size: usize,
+    pub max_response_size: usize,
+    /// Calls at once, of all functions together.
+    pub max_concurrency: u32,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub source: Source,
+    pub env: BTreeMap<String, String>,
+    /// How long one call may run.
+    pub timeout: Duration,
+    /// The most memory one call may use, in bytes.
+    pub memory: usize,
+}
+
+/// What to run, and so which runtime runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The path of a WebAssembly component.
+    Wasm(PathBuf),
+}
+
+/// Everything that is wrong with a config file.
+#[derive(Debug)]
+pub struct Errors(pub Vec<String>);
+
+impl std::fmt::Display for Errors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("\n"))
+    }
+}
+
+impl std::error::Error for Errors {}
+
+// The file as written, before checking.
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default)]
+    server: ServerFile,
+    #[serde(default)]
+    storage: StorageFile,
+    #[serde(default)]
+    defaults: Limits,
+    functions: BTreeMap<String, FunctionFile>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerFile {
+    listen: Option<String>,
+    max_request_size: Option<String>,
+    max_response_size: Option<String>,
+    max_concurrency: Option<u32>,
+    auth: Option<AuthFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthFile {
+    token: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageFile {
+    path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    timeout: Option<String>,
+    memory: Option<String>,
+}
+
+// `Limits` is not flattened into this, as that would let unknown fields through.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FunctionFile {
+    runtime: RuntimeFile,
+    component: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    timeout: Option<String>,
+    memory: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RuntimeFile {
+    Wasm,
+}
+
+/// The most memory a WebAssembly function can address.
+const MOST_MEMORY: usize = 4 << 30;
+
+/// Reads a config file's `text`. `env` looks up environment variables.
+pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Errors> {
+    // Snippets would quote the file, which may hold secrets.
+    let options = serde_saphyr::options! { with_snippet: false };
+    let file: File = serde_saphyr::from_str_with_options(text, options)
+        .map_err(|error| Errors(vec![error.to_string()]))?;
+    let mut check = Check {
+        env,
+        errors: Vec::new(),
+    };
+
+    let server = check.server(file.server);
+    let storage = check.value(
+        "storage.path",
+        file.storage.path,
+        "/var/lib/roundhouse".into(),
+        |text| Ok(PathBuf::from(text)),
+    );
+    let builtin = (Duration::from_secs(3), 64 << 20);
+    let defaults = check.limits("defaults", file.defaults, builtin);
+    if file.functions.is_empty() {
+        check.fail("functions", "at least one function is needed");
+    }
+    let functions = file
+        .functions
+        .into_iter()
+        .filter_map(|(name, raw)| {
+            let function = check.function(&name, raw, defaults)?;
+            Some((name, function))
+        })
+        .collect();
+
+    if check.errors.is_empty() {
+        Ok(Config {
+            server,
+            storage,
+            functions,
+        })
+    } else {
+        Err(Errors(check.errors))
+    }
+}
+
+struct Check<'a> {
+    env: &'a dyn Fn(&str) -> Option<String>,
+    errors: Vec<String>,
+}
+
+impl Check<'_> {
+    fn fail(&mut self, field: &str, problem: &str) {
+        self.errors.push(format!("{field}: {problem}"));
+    }
+
+    /// `value` with every `${...}` replaced. Replacements are not expanded again.
+    fn text(&mut self, field: &str, value: &str) -> Option<String> {
+        match interpolate(value, self.env) {
+            Ok(text) => Some(text),
+            Err(problem) => {
+                self.fail(field, &problem);
+                None
+            }
+        }
+    }
+
+    /// Reads an optional value with `parse`, giving `default` when it is absent.
+    fn value<T>(
+        &mut self,
+        field: &str,
+        value: Option<String>,
+        default: T,
+        parse: impl Fn(&str) -> Result<T, String>,
+    ) -> T {
+        let Some(raw) = value else { return default };
+        let Some(text) = self.text(field, &raw) else {
+            return default;
+        };
+        parse(&text).unwrap_or_else(|problem| {
+            // What a variable held may be a secret, so the file's own text is shown instead.
+            self.fail(field, &format!("`{raw}` {problem}"));
+            default
+        })
+    }
+
+    fn server(&mut self, raw: ServerFile) -> Server {
+        let listen = self.value(
+            "server.listen",
+            raw.listen,
+            std::net::SocketAddr::from(([0, 0, 0, 0], 8090)),
+            |text| {
+                text.parse()
+                    .map_err(|_| "is not an address and port".into())
+            },
+        );
+        let token = raw.auth.and_then(|auth| {
+            let token = self.text("server.auth.token", &auth.token)?;
+            if token.is_empty() {
+                self.fail("server.auth.token", "must not be empty");
+            }
+            Some(token)
+        });
+        let max_concurrency = raw.max_concurrency.unwrap_or(16);
+        if !(1..=1000).contains(&max_concurrency) {
+            self.fail("server.max_concurrency", "must be from 1 to 1000");
+        }
+        Server {
+            listen,
+            max_request_size: self.value(
+                "server.max_request_size",
+                raw.max_request_size,
+                64 << 10,
+                size,
+            ),
+            max_response_size: self.value(
+                "server.max_response_size",
+                raw.max_response_size,
+                1 << 20,
+                size,
+            ),
+            max_concurrency,
+            token,
+        }
+    }
+
+    fn limits(&mut self, at: &str, raw: Limits, base: (Duration, usize)) -> (Duration, usize) {
+        let field = format!("{at}.timeout");
+        let timeout = self.value(&field, raw.timeout, base.0, duration);
+        if timeout.is_zero() {
+            self.fail(&field, "must be longer than zero");
+        }
+        let field = format!("{at}.memory");
+        let memory = self.value(&field, raw.memory, base.1, size);
+        if memory > MOST_MEMORY {
+            self.fail(&field, "must be at most 4GiB");
+        }
+        (timeout, memory)
+    }
+
+    fn function(
+        &mut self,
+        name: &str,
+        raw: FunctionFile,
+        defaults: (Duration, usize),
+    ) -> Option<Function> {
+        let at = format!("functions.{name}");
+        // Names are part of an address, and may have to name a host or a container one day.
+        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
+            let problem = "a name is up to 63 lowercase letters, digits and `-`";
+            self.fail(&at, problem);
+        }
+        let limits = Limits {
+            timeout: raw.timeout,
+            memory: raw.memory,
+        };
+        let (timeout, memory) = self.limits(&at, limits, defaults);
+        let mut env = BTreeMap::new();
+        for (name, value) in raw.env {
+            let field = format!("{at}.env.{name}");
+            if name.is_empty() || name.contains(['=', '\0']) {
+                self.fail(&field, "is not a name for a variable");
+            }
+            if let Some(value) = self.text(&field, &value) {
+                env.insert(name, value);
+            }
+        }
+        let source = match raw.runtime {
+            RuntimeFile::Wasm => {
+                let field = format!("{at}.component");
+                let Some(path) = raw.component else {
+                    self.fail(&field, "the path of a component is needed");
+                    return None;
+                };
+                Source::Wasm(self.text(&field, &path)?.into())
+            }
+        };
+        Some(Function {
+            source,
+            env,
+            timeout,
+            memory,
+        })
+    }
+}
+
+/// Replaces `${NAME}` with a variable and `${file:/path}` with the contents of a file.
+fn interpolate(value: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let (name, after) = rest[start + 2..]
+            .split_once('}')
+            .ok_or("`${` is never closed")?;
+        match name.strip_prefix("file:") {
+            Some(path) => {
+                let contents = std::fs::read_to_string(path)
+                    .map_err(|problem| format!("cannot read `{path}`: {problem}"))?;
+                out.push_str(contents.trim_end_matches(['\r', '\n']));
+            }
+            None => out.push_str(&env(name).ok_or_else(|| format!("`{name}` is not set"))?),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// A number followed by `ms`, `s` or `m`.
+fn duration(text: &str) -> Result<Duration, String> {
+    with_unit(text, &[("ms", 1), ("s", 1000), ("m", 60_000)])
+        .map(Duration::from_millis)
+        .ok_or_else(|| "is not a duration such as 500ms, 5s or 5m".into())
+}
+
+/// A positive number followed by `B`, `KiB`, `MiB` or `GiB`.
+fn size(text: &str) -> Result<usize, String> {
+    let units = [
+        ("B", 1),
+        ("KiB", 1 << 10),
+        ("MiB", 1 << 20),
+        ("GiB", 1 << 30),
+    ];
+    with_unit(text, &units)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| "is not a size such as 64KiB or 2GiB".into())
+}
+
+fn with_unit(text: &str, units: &[(&str, u64)]) -> Option<u64> {
+    let digits = text.find(|c: char| !c.is_ascii_digit())?;
+    let (number, unit) = text.split_at(digits);
+    let (_, scale) = units.iter().find(|(name, _)| *name == unit)?;
+    number.parse::<u64>().ok()?.checked_mul(*scale)
+}
