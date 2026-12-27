@@ -192,3 +192,42 @@ fn a_mistake_does_not_show_a_secret() {
     let problems = load(text, &env).err().unwrap().to_string();
     assert!(!problems.contains("secret"), "{problems}");
 }
+
+#[test]
+fn tenants_have_functions_of_their_own() {
+    let config = ok("
+functions: { a: { runtime: wasm, component: /a.wasm } }
+tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm, timeout: 9s } } } }
+");
+    assert_eq!(config.functions["a"].source, Source::Wasm("/a.wasm".into()));
+    assert_eq!(
+        config.functions["shop/a"].source,
+        Source::Wasm("/b.wasm".into())
+    );
+    assert_eq!(config.functions["shop/a"].timeout, Duration::from_secs(9));
+    ok("tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm } } } }");
+    refused(
+        "tenants: { shop: { functions: {} } }",
+        &["at least one function"],
+    );
+    let f = "functions: { a: { runtime: wasm, component: /a.wasm } }";
+    refused(
+        &format!("tenants: {{ default: {{ {f} }} }}"),
+        &["tenants.default: its functions are"],
+    );
+    refused(
+        &format!("tenants: {{ a/b: {{ {f} }} }}"),
+        &["tenants.a/b: a name is"],
+    );
+    refused(
+        "tenants: { shop: { functions: { A: { runtime: wasm } } } }",
+        &[
+            "tenants.shop.functions.A: a name is",
+            "tenants.shop.functions.A.component: the path",
+        ],
+    );
+    refused(
+        &format!("{f}\nstationmaster: {{ url: x, public_key: y }}"),
+        &["stationmaster.url", "stationmaster.public_key"],
+    );
+}

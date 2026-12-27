@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use telegraph::connection::Times;
+use telegraph::guard::Guard;
 use telegraph::process;
 use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
@@ -112,13 +114,31 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             .map_err(|error| error.to_string())?,
         None => Tracer::off(),
     };
-    let server = Server::bind(loaded, tracer.clone())
+    let guard = match &config.stationmaster {
+        Some(settings) => {
+            let storage = &config.storage.path;
+            let opened = Guard::open("roundhouse", settings, storage, Times::default()).await;
+            let (guard, follow) = opened.map_err(|error| error.to_string())?;
+            tokio::spawn(follow);
+            Some(guard)
+        }
+        None => None,
+    };
+    let me = guard.as_ref().map(|guard| guard.identity().clone());
+    let server = Server::bind(loaded, tracer.clone(), guard)
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     // Installed before saying we are listening; until then a signal ends the process.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
     eprintln!("listening on {address}");
+
+    if let Some(me) = me {
+        eprintln!("{} has the public key {}", me.name, me.key.public());
+        if config.server.token.is_some() {
+            eprintln!("warning: the single token still lets anyone in who has it");
+        }
+    }
 
     let state = server.state();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -162,6 +182,7 @@ async fn reload(path: &str, first: &Config, state: &State) -> Result<Wasm, Strin
     for (field, same) in [
         ("server.listen", new.server.listen == first.server.listen),
         ("storage.path", new.storage.path == first.storage.path),
+        ("stationmaster", new.stationmaster == first.stationmaster),
         ("tracing", new.tracing == first.tracing),
     ] {
         if !same {

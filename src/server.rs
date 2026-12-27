@@ -9,20 +9,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{CONNECTION, HOST, RETRY_AFTER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
+use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::Incoming;
+use telegraph::access::Ask;
+use telegraph::guard::Guard;
+use telegraph::identity::{take, Name};
 use telegraph::live::Live;
 use telegraph::server::{answer, operate, read, same_token, serve, with, Reply};
 use telegraph::trace::{self, Active, Context, Kind, Tracer};
 use tokio::net::TcpListener;
 
-use crate::config;
+use crate::config::{self, key, DEFAULT_TENANT};
 use crate::metrics::{Ended, Metrics};
 use crate::runtime::{CallError, Function};
 
-/// Functions are called at this followed by their name.
+/// Functions are called at this followed by their name. Those of a tenant have it before this.
 const PATH: &str = "/functions/";
+const TENANTS: &str = "/tenants/";
 /// Holds the token. Not `Authorization`, which is the client's and reaches the function.
 const TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
@@ -103,10 +108,12 @@ pub struct State {
     running: Running,
     pub metrics: Metrics,
     pub tracer: Tracer,
+    /// Absent without stationmaster.
+    guard: Option<Guard>,
 }
 
 impl State {
-    fn new(loaded: Loaded, tracer: Tracer) -> Self {
+    fn new(loaded: Loaded, tracer: Tracer, guard: Option<Guard>) -> Self {
         let metrics = Metrics::default();
         show(&metrics, &loaded);
         Self {
@@ -114,6 +121,7 @@ impl State {
             running: Running::default(),
             metrics,
             tracer,
+            guard,
         }
     }
 
@@ -139,9 +147,9 @@ fn show(metrics: &Metrics, loaded: &Loaded) {
 }
 
 impl Server {
-    pub async fn bind(loaded: Loaded, tracer: Tracer) -> io::Result<Self> {
+    pub async fn bind(loaded: Loaded, tracer: Tracer, guard: Option<Guard>) -> io::Result<Self> {
         let listener = TcpListener::bind(loaded.config.listen).await?;
-        let state = Arc::new(State::new(loaded, tracer));
+        let state = Arc::new(State::new(loaded, tracer, guard));
         Ok(Self { listener, state })
     }
 
@@ -169,7 +177,10 @@ impl Server {
 async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     // Ready as soon as it listens: every function is loaded before that.
     let ready = || Ok(());
-    let metrics = || state.metrics.render(state.tracer.counts());
+    let metrics = || {
+        let spans = state.tracer.counts();
+        state.metrics.render(spans, state.guard.as_ref())
+    };
     if let Some(answer) = operate(&request, ready, metrics) {
         return answer;
     }
@@ -200,17 +211,32 @@ async fn handle(
         (answer(status, text), failed_with(status))
     };
     let (mut head, body) = request.into_parts();
-    let Some((name, uri)) = target(&head.uri) else {
+    let Some((tenant, function, uri)) = target(&head.uri) else {
         return refuse(StatusCode::NOT_FOUND, "call /functions/<name>");
     };
-    if let Some(token) = &loaded.config.token {
-        if !carries(&head.headers, token) {
+    let name = key(&tenant, &function);
+    let token = loaded.config.token.as_ref();
+    let has_token = token.map(|token| carries(&head.headers, token));
+    match (&state.guard, has_token) {
+        (None, Some(false)) => {
             return refuse(
                 StatusCode::UNAUTHORIZED,
                 "a valid Roundhouse-Token is needed",
             );
         }
+        (None, _) => {}
+        (Some(_), Some(true)) => state.metrics.old_token(),
+        (Some(guard), _) => {
+            // Before anything is said about the function, which may be none of the caller's business.
+            if let Err(refusal) = permitted(guard, &mut head, &tenant, &function) {
+                let status = refusal.status();
+                state.metrics.refused(status.as_u16());
+                return (refusal, failed_with(status));
+            }
+        }
     }
+    // Nobody's token may reach the function, which could then act for them.
+    take(&mut head.headers, false);
     let Some(hosted) = loaded.functions.get(&name) else {
         return refuse(StatusCode::NOT_FOUND, "no such function");
     };
@@ -302,14 +328,64 @@ async fn handle(
     (response, problem)
 }
 
+/// Whether stationmaster's policies let the sender call this function, or the answer that refuses it.
+fn permitted(guard: &Guard, head: &mut Parts, tenant: &str, function: &str) -> Result<(), Reply> {
+    let caller = guard.caller(&mut head.headers, false)?;
+    let function = format!("roundhouse:{tenant}:function/{function}");
+    let Ok(function) = function.parse::<Name>() else {
+        return Err(answer(StatusCode::NOT_FOUND, "no such function"));
+    };
+    let stated = [("event.type", "ce-type"), ("event.source", "ce-source")];
+    let stated = stated.map(|(fact, header)| Some((fact, attribute(&head.headers, header)?)));
+    let mut facts: Vec<(&str, &str)> = vec![("http.method", head.method.as_str())];
+    let stated = stated.iter().flatten();
+    facts.extend(stated.map(|(fact, value)| (*fact, value.as_str())));
+    let trace = head.headers.get(TRACEPARENT);
+    let trace = trace.and_then(|v| trace::trace_id(v.to_str().ok()?));
+    let ask = Ask {
+        caller: &caller,
+        action: "roundhouse:CallFunction",
+        resource: &function,
+        facts: &facts,
+    };
+    guard.allow(&ask, trace.as_deref())
+}
+
+/// An attribute of the event, as the function will read it. `None` if that is not certain, such as when
+/// it is there twice: then a policy that denies something by it applies, and one that allows does not.
+fn attribute(headers: &HeaderMap, name: &str) -> Option<String> {
+    let mut all = headers.get_all(name).iter();
+    let (Some(value), None) = (all.next(), all.next()) else {
+        return None;
+    };
+    // It may be written with `%20` for a space, and so on.
+    let mut parts = value.to_str().ok()?.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let digits = part.get(..2)?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        bytes.extend(part[2..].bytes());
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    // Some would take the quotes away, and some would not.
+    (!text.starts_with('"')).then_some(text)
+}
+
 #[allow(clippy::unnecessary_wraps)]
 fn failed_with(status: StatusCode) -> Option<String> {
     Some(format!("answered {}", status.as_u16()))
 }
 
-/// The function that is called, and the address as it sees it: what follows its name.
-fn target(uri: &Uri) -> Option<(String, Uri)> {
-    let rest = uri.path().strip_prefix(PATH)?;
+/// The tenant and the function that is called, and the address as it sees it: what follows its name.
+fn target(uri: &Uri) -> Option<(String, String, Uri)> {
+    let (tenant, rest) = match uri.path().strip_prefix(TENANTS) {
+        Some(rest) => rest.split_at_checked(rest.find('/')?)?,
+        None => (DEFAULT_TENANT, uri.path()),
+    };
+    let rest = rest.strip_prefix(PATH)?;
     let (name, path) = match rest.find('/') {
         Some(at) => rest.split_at(at),
         None => (rest, "/"),
@@ -318,7 +394,7 @@ fn target(uri: &Uri) -> Option<(String, Uri)> {
         Some(query) => format!("{path}?{query}"),
         None => path.to_string(),
     };
-    Some((name.to_string(), seen.parse().ok()?))
+    Some((tenant.to_string(), name.to_string(), seen.parse().ok()?))
 }
 
 fn carries(headers: &HeaderMap, token: &str) -> bool {

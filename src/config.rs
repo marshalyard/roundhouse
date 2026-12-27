@@ -6,16 +6,37 @@ use std::time::Duration;
 
 use http::Uri;
 use serde::Deserialize;
-use telegraph::config::{address, duration, parse, size, Check, TracingFile};
+use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
+use telegraph::guard::Settings;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server: Server,
     pub storage: Storage,
+    /// By their [`key`].
     pub functions: BTreeMap<String, Function>,
+    /// Who asks it who may call. Without it, anyone with the token may, if one is set.
+    pub stationmaster: Option<Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+}
+
+/// Owns the functions for which no tenant is named.
+pub const DEFAULT_TENANT: &str = "default";
+
+/// What a function is known by here: its name, after that of its tenant if it is not the default one,
+/// as in `shop/resize`.
+pub fn key(tenant: &str, function: &str) -> String {
+    match tenant {
+        DEFAULT_TENANT => function.into(),
+        _ => format!("{tenant}/{function}"),
+    }
+}
+
+/// The tenant and the name of a function.
+pub fn parts(key: &str) -> (&str, &str) {
+    key.split_once('/').unwrap_or((DEFAULT_TENANT, key))
 }
 
 #[derive(Debug, Clone)]
@@ -97,9 +118,19 @@ struct File {
     storage: StorageFile,
     #[serde(default)]
     defaults: LimitsFile,
+    #[serde(default)]
     functions: BTreeMap<String, FunctionFile>,
     #[serde(default)]
+    tenants: BTreeMap<String, TenantFile>,
+    stationmaster: Option<StationmasterFile>,
+    #[serde(default)]
     tracing: TracingFile,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantFile {
+    functions: BTreeMap<String, FunctionFile>,
 }
 
 #[derive(Default, Deserialize)]
@@ -192,22 +223,34 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         concurrency: 4,
     };
     let defaults = limits(&mut check, "defaults", file.defaults, builtin);
-    if file.functions.is_empty() {
+    let stationmaster = check.stationmaster(file.stationmaster);
+    let mut all = vec![(DEFAULT_TENANT.to_string(), String::new(), file.functions)];
+    for (tenant, file) in file.tenants {
+        let at = format!("tenants.{tenant}");
+        if tenant == DEFAULT_TENANT {
+            check.fail(&at, "its functions are those outside of `tenants`");
+        }
+        named(&mut check, &at, &tenant);
+        all.push((tenant, format!("{at}."), file.functions));
+    }
+    if all.iter().all(|(_, _, functions)| functions.is_empty()) {
         check.fail("functions", "at least one function is needed");
     }
-    let functions = file
-        .functions
-        .into_iter()
-        .filter_map(|(name, raw)| {
-            let function = function(&mut check, &name, raw, defaults)?;
-            Some((name, function))
-        })
-        .collect();
+    let mut functions = BTreeMap::new();
+    for (tenant, at, raw) in all {
+        for (name, raw) in raw {
+            let at = format!("{at}functions.{name}");
+            if let Some(function) = function(&mut check, &at, &name, raw, defaults) {
+                functions.insert(key(&tenant, &name), function);
+            }
+        }
+    }
 
     check.finish(Config {
         server,
         storage,
         functions,
+        stationmaster,
         tracing,
     })
 }
@@ -284,25 +327,29 @@ fn origin(check: &mut Check, field: &str, raw: &str) -> Option<Origin> {
     origin
 }
 
+/// Names are part of an address, and may have to name a host or a container one day.
+fn named(check: &mut Check, at: &str, name: &str) {
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
+        let problem = "a name is up to 63 lowercase letters, digits and `-`";
+        check.fail(at, problem);
+    }
+}
+
 fn function(
     check: &mut Check,
+    at: &str,
     name: &str,
     raw: FunctionFile,
     defaults: Limits,
 ) -> Option<Function> {
-    let at = format!("functions.{name}");
-    // Names are part of an address, and may have to name a host or a container one day.
-    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-    if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
-        let problem = "a name is up to 63 lowercase letters, digits and `-`";
-        check.fail(&at, problem);
-    }
+    named(check, at, name);
     let own = LimitsFile {
         timeout: raw.timeout,
         memory: raw.memory,
         concurrency: raw.concurrency,
     };
-    let limits = limits(check, &at, own, defaults);
+    let limits = limits(check, at, own, defaults);
     let field = format!("{at}.allow_http");
     let allow_http = raw.allow_http.iter();
     let allow_http = allow_http

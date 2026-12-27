@@ -1,4 +1,4 @@
-# Every setting. Only `functions` is needed; the other values shown are the defaults, except where
+# Every setting. Only a function is needed; the other values shown are the defaults, except where
 # noted. `${NAME}` is replaced by an environment variable and `${file:/path}` by a file's contents.
 server:
   listen: 127.0.0.1:8090        # default 0.0.0.0:8090
@@ -9,6 +9,12 @@ server:
 storage:
   path: ./target/storage        # default /var/lib/roundhouse; keeps compiled functions
   compiled_ttl: 7d              # how long one is kept after it was last used
+# Off unless set. Then stationmaster's policies decide who may call which function.
+# stationmaster:
+#   url: http://localhost:8060
+#   public_key: "3f9a..."       # 64 hexadecimal digits; stationmaster prints it when it starts
+#   name: roundhouse-2          # default roundhouse; needed if there are several
+#   max_age: 24h                # default no limit; refuse everyone if the permissions are older
 # Off unless set. A span for each call goes to an OpenTelemetry collector, as OTLP over HTTP in JSON.
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
@@ -24,3 +30,8 @@ functions:
     component: ./examples/order-total/target/wasm32-wasip2/release/order-total.wasm
     # env: { CURRENCY: EUR }    # all that the function sees of the environment
     # allow_http: ["https://api.example.com"]  # default none; where it may send requests
+# Functions of others, called at /tenants/shop/functions/resize. Those above are the tenant `default`'s.
+# tenants:
+#   shop:
+#     functions:
+#       resize: { runtime: wasm, component: ./resize.wasm }

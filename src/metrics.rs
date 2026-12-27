@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 
+use crate::config::parts;
 use crate::runtime::Usage;
 
 /// How a call ended.
@@ -58,6 +60,8 @@ struct All {
     refused: BTreeMap<u16, u64>,
     /// Applied, and refused.
     reloads: [u64; 2],
+    /// Let in with the single token although stationmaster is asked.
+    old_token: u64,
 }
 
 struct Counts {
@@ -99,6 +103,10 @@ impl Metrics {
         *self.all().refused.entry(status).or_default() += 1;
     }
 
+    pub fn old_token(&self) {
+        self.all().old_token += 1;
+    }
+
     pub fn throttled(&self, function: &str) {
         self.count(function, |counts| counts.throttled += 1);
     }
@@ -126,14 +134,16 @@ impl Metrics {
     }
 
     /// `spans` is how many were sent and dropped, when tracing is on.
-    pub fn render(&self, spans: Option<(u64, u64)>) -> String {
+    pub fn render(&self, spans: Option<(u64, u64)>, guard: Option<&Guard>) -> String {
         let all = self.all();
         let mut text = Text::default();
-        // Every function is the default tenant's until there are others (ADR 7).
         let functions: Vec<_> = all
             .functions
             .iter()
-            .map(|(name, counts)| (format!("tenant=\"default\",function=\"{name}\""), counts))
+            .map(|(key, counts)| {
+                let (tenant, name) = parts(key);
+                (format!("tenant=\"{tenant}\",function=\"{name}\""), counts)
+            })
             .collect();
         let mut each = |name: &str, kind: &str, help: &str, line: &dyn Fn(&Counts) -> String| {
             text.head(name, kind, help);
@@ -206,6 +216,13 @@ impl Metrics {
                 "Spans of sampled traces, by whether they reached the collector or were dropped.",
                 [("exported", exported), ("dropped", dropped)],
             );
+        }
+        if let Some(guard) = guard {
+            let name = "roundhouse_old_token_requests_total";
+            let help = "Requests let in with the single token. Remove it when this stands still.";
+            text.head(name, "counter", help);
+            text.sample(name, "", all.old_token);
+            guard.metrics("roundhouse", &mut text);
         }
         text.finish()
     }

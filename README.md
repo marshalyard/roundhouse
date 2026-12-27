@@ -69,20 +69,53 @@ event's; roundhouse does not require them. It does not matter who calls:
 [pointsman](https://github.com/marshalyard/pointsman) with a background event, gatehouse (planned)
 with a client's request, or `curl`.
 
+A function under `tenants` in the config is called at `/tenants/<tenant>/functions/<name>`. Those outside
+belong to the tenant `default`, and have both addresses.
+
 The caller gets the function's own response, or:
 
 | Status | Why |
 |---|---|
-| 401 | the `Roundhouse-Token` header is missing or wrong |
+| 401 | the token is missing or not valid |
+| 403 | [stationmaster](#who-may-call)'s policies do not let the caller, whether there is such a function or not |
 | 404 | no such function |
 | 408 | the request's body took over 30 seconds to arrive |
 | 413 | the request is larger than `max_request_size` |
 | 429 | as many calls are running as the function's `concurrency` or `max_concurrency` allows; `Retry-After` says when to try again |
 | 500 | the function crashed, ran out of memory or did not answer |
 | 502 | its response is larger than `max_response_size` |
+| 503 | no permissions were received from stationmaster yet, they are older than `max_age`, or a clock is wrong |
 | 504 | it ran longer than its `timeout` |
 
 A call is stopped when its caller disconnects.
+
+## Who may call
+
+Without `stationmaster` in the config, anyone who can reach roundhouse can call every function. A token
+in `server.auth` limits that to those who send it as `Roundhouse-Token`.
+
+With it, [stationmaster](https://github.com/marshalyard/stationmaster) decides about each caller and
+function:
+
+1. Set `stationmaster.url`, and `stationmaster.public_key` to the key that stationmaster prints when it
+   starts.
+2. Start roundhouse. It prints `stationmaster::component/roundhouse has the public key …`.
+3. Register that key with `stationmaster apply`, as a
+   [`Component`](https://github.com/marshalyard/stationmaster#connecting-a-component).
+4. Give callers a policy that allows `roundhouse:CallFunction` on `roundhouse:<tenant>:function/<name>`. It
+   can have the conditions `event.type`, `event.source` and `http.method`.
+
+A caller signs a token with its own key and sends it as `Marshalyard-Token`. The function never sees it.
+`Authorization` is left to the function.
+
+- **It goes on while stationmaster is down,** with its copy of the permissions. That copy has no age limit
+  unless you set `max_age`. A permission taken away in the meantime still works until then.
+- **Register keys and policies before events are sent.** pointsman gives an event up on `401` and `403`.
+- **To move over step by step,** keep `server.auth`. The old token is still accepted, and lets anyone who has
+  it call everything. Remove it once `roundhouse_old_token_requests_total` stands still.
+- `storage.path` now also holds roundhouse's private key, `identity.key`. If it is lost, register the new one.
+
+pointsman cannot sign its deliveries yet, so it still needs the old token.
 
 ## With pointsman
 
@@ -160,6 +193,16 @@ used for `storage.compiled_ttl`, 7 days unless set, is removed. One that is load
 function used is in the same numbers: calls, run time and memory, failed calls included. They start
 again from zero when roundhouse restarts.
 
+With stationmaster there are also:
+
+| Metric | |
+|---|---|
+| `roundhouse_access_checks_total` | requests by `result`: `allowed`, `denied`, or `unknown` when the token was missing or not valid |
+| `roundhouse_stationmaster_connected` | 1 while connected |
+| `roundhouse_policies_age_seconds` | for how long the permissions may have been out of date |
+| `roundhouse_policies_refused` | changes that this version could not read; update roundhouse |
+| `roundhouse_old_token_requests_total` | requests let in with the old token |
+
 `roundhouse_config_reloads_total` counts reloads by `result`, and `roundhouse_spans_total` counts
 spans that were `exported` or `dropped`.
 
@@ -170,7 +213,7 @@ before anything changes: if one function cannot run, the reload is refused, the 
 the old config stays. Calls that are running finish on what they started with, and still count
 towards the limits.
 
-`server.listen`, `storage.path` and `tracing` need a restart, and a reload that changes them is
+`server.listen`, `storage.path`, `stationmaster` and `tracing` need a restart, and a reload that changes them is
 refused. The environment of a running process cannot change, so rotate a secret with
 `${file:/path}`. While old calls finish, both versions of a function are in memory.
 

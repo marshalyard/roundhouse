@@ -99,10 +99,17 @@ impl Roundhouse {
         let (mut command, dir) = command("run", yaml);
         let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut first = String::new();
-        stderr.read_line(&mut first).unwrap();
-        let address = first.trim().strip_prefix("listening on ");
-        let address = address.unwrap_or_else(|| panic!("{first}")).to_string();
+        // It may have connected to stationmaster before that.
+        let mut before = String::new();
+        let address = loop {
+            let mut line = String::new();
+            let read = stderr.read_line(&mut line).unwrap();
+            if let Some(address) = line.trim().strip_prefix("listening on ") {
+                break address.to_string();
+            }
+            before.push_str(&line);
+            assert!(read > 0, "{before}");
+        };
         let lines = Arc::new(Mutex::new(Vec::new()));
         let into = lines.clone();
         std::thread::spawn(move || {
