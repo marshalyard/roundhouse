@@ -29,7 +29,8 @@ fn everything_but_the_function_has_a_default() {
     assert_eq!(config.server.max_response_size, 1 << 20);
     assert_eq!(config.server.max_concurrency, 16);
     assert_eq!(config.server.token, None);
-    assert_eq!(config.storage.to_str(), Some("/var/lib/roundhouse"));
+    assert_eq!(config.storage.path.to_str(), Some("/var/lib/roundhouse"));
+    assert_eq!(config.storage.compiled_ttl, Duration::from_secs(604_800));
     let function = &config.functions["a"];
     assert_eq!(function.source, Source::Wasm("/a.wasm".into()));
     assert_eq!(function.timeout, Duration::from_secs(3));

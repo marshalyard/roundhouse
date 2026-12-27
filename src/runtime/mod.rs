@@ -21,6 +21,9 @@ pub type Task<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Runtime: Send + Sync {
     /// Loads and checks a function, once, before it is called.
     fn prepare<'a>(&'a self, spec: &'a Spec) -> Task<'a, Result<Box<dyn Function>, String>>;
+
+    /// Removes what it no longer needs. Called after everything is prepared, and now and then.
+    fn tidy(&self) {}
 }
 
 /// A function that is ready to be called.

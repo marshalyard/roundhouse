@@ -18,6 +18,9 @@ const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <con
 /// How long stopping may take before calls that still run are cut off.
 const GRACE: Duration = Duration::from_secs(25);
 
+/// How often compiled functions that are no longer used are looked for.
+const TIDY_EVERY: Duration = Duration::from_secs(3600);
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -53,9 +56,9 @@ fn load(path: &str) -> Result<Config, String> {
 }
 
 /// Loads every function, keeping what is compiled only if `keep` is set.
-async fn prepare(config: &Config, keep: bool) -> Result<Loaded, String> {
+async fn prepare(config: &Config, keep: bool) -> Result<(Loaded, Wasm), String> {
     let memory = config.functions.values().map(|f| f.memory).max();
-    let storage = keep.then(|| config.storage.clone());
+    let storage = keep.then_some(&config.storage);
     let wasm = Wasm::new(config.server.max_concurrency, memory.unwrap_or(0), storage)?;
     let mut functions = BTreeMap::new();
     for (name, function) in &config.functions {
@@ -76,10 +79,12 @@ async fn prepare(config: &Config, keep: bool) -> Result<Loaded, String> {
         let hosted = Hosted::new(prepared, function.concurrency, started.elapsed());
         functions.insert(name.clone(), hosted);
     }
-    Ok(Loaded {
+    wasm.tidy();
+    let loaded = Loaded {
         config: config.server.clone(),
         functions,
-    })
+    };
+    Ok((loaded, wasm))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -88,7 +93,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn check(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let loaded = runtime()?.block_on(prepare(&config, false))?;
+    let (loaded, _) = runtime()?.block_on(prepare(&config, false))?;
     let count = loaded.functions.len();
     println!("ok: {count} function{}", if count == 1 { "" } else { "s" });
     Ok(())
@@ -104,7 +109,7 @@ fn run(path: &str) -> Result<(), String> {
 }
 
 async fn serve(path: &str, config: Config) -> Result<(), String> {
-    let loaded = prepare(&config, true).await?;
+    let (loaded, mut wasm) = prepare(&config, true).await?;
     let tracer = config
         .tracing
         .as_ref()
@@ -127,18 +132,23 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
     }));
+    let mut tidy = tokio::time::interval(TIDY_EVERY);
     loop {
         tokio::select! {
             Some(()) = hang_up.recv() => {
                 let outcome = reload(path, &config, &state).await;
                 state.metrics.reloaded(outcome.is_ok());
                 match outcome {
-                    Ok(()) => eprintln!("reloaded the config"),
+                    Ok(new) => {
+                        wasm = new;
+                        eprintln!("reloaded the config");
+                    }
                     Err(problem) => {
                         eprintln!("reload refused, keeping the old config:\n{problem}");
                     }
                 }
             }
+            _ = tidy.tick() => wasm.tidy(),
             () = end.asked() => break,
         }
     }
@@ -158,19 +168,20 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
 }
 
 /// Loads everything again and serves it, or changes nothing. `first` is the config at the start.
-async fn reload(path: &str, first: &Config, state: &State) -> Result<(), String> {
+async fn reload(path: &str, first: &Config, state: &State) -> Result<Wasm, String> {
     let new = load(path)?;
     for (field, same) in [
         ("server.listen", new.server.listen == first.server.listen),
-        ("storage.path", new.storage == first.storage),
+        ("storage.path", new.storage.path == first.storage.path),
         ("tracing", new.tracing == first.tracing),
     ] {
         if !same {
             return Err(format!("{field}: a change needs a restart"));
         }
     }
-    state.replace(prepare(&new, true).await?);
-    Ok(())
+    let (loaded, wasm) = prepare(&new, true).await?;
+    state.replace(loaded);
+    Ok(wasm)
 }
 
 /// The signals that ask the process to stop.

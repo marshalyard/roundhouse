@@ -10,11 +10,18 @@ use serde::Deserialize;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server: Server,
-    /// Where compiled functions are kept.
-    pub storage: PathBuf,
+    pub storage: Storage,
     pub functions: BTreeMap<String, Function>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Storage {
+    /// Where compiled functions are kept.
+    pub path: PathBuf,
+    /// How long a compiled function is kept after it was last used.
+    pub compiled_ttl: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +148,7 @@ struct AuthFile {
 #[serde(deny_unknown_fields)]
 struct StorageFile {
     path: Option<String>,
+    compiled_ttl: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -195,12 +203,20 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     };
 
     let server = check.server(file.server);
-    let storage = check.value(
-        "storage.path",
-        file.storage.path,
-        "/var/lib/roundhouse".into(),
-        |text| Ok(PathBuf::from(text)),
-    );
+    let storage = Storage {
+        path: check.value(
+            "storage.path",
+            file.storage.path,
+            "/var/lib/roundhouse".into(),
+            |text| Ok(PathBuf::from(text)),
+        ),
+        compiled_ttl: check.value(
+            "storage.compiled_ttl",
+            file.storage.compiled_ttl,
+            Duration::from_secs(7 * 86_400),
+            duration,
+        ),
+    };
     let tracing = file.tracing.and_then(|raw| check.tracing(raw));
     let builtin = Limits {
         timeout: Duration::from_secs(3),
@@ -458,11 +474,18 @@ fn interpolate(value: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Stri
     Ok(out)
 }
 
-/// A number followed by `ms`, `s` or `m`.
+/// A number followed by `ms`, `s`, `m`, `h` or `d`.
 fn duration(text: &str) -> Result<Duration, String> {
-    with_unit(text, &[("ms", 1), ("s", 1000), ("m", 60_000)])
+    let units = [
+        ("ms", 1),
+        ("s", 1000),
+        ("m", 60_000),
+        ("h", 3_600_000),
+        ("d", 86_400_000),
+    ];
+    with_unit(text, &units)
         .map(Duration::from_millis)
-        .ok_or_else(|| "is not a duration such as 500ms, 5s or 5m".into())
+        .ok_or_else(|| "is not a duration such as 500ms, 5s or 7d".into())
 }
 
 /// A positive number followed by `B`, `KiB`, `MiB` or `GiB`.

@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 Runs functions. A function receives an HTTP request carrying a
 [CloudEvent](https://cloudevents.io) and answers with an HTTP response.
 
-> **Status: a first working version.** It runs WebAssembly functions, called over HTTP. It is not
-> ready for real use: see [what is missing](#plan). The
+> **Status: early.** It runs WebAssembly functions, and settings may still change between `0.x`
+> versions. Containers are [next](#plan). The
 > [design](https://marshalyard.github.io/docs/design/functions.html) covers the whole.
 
 A roundhouse is the building in a rail yard where engines of different kinds are kept and sent out
@@ -37,6 +37,29 @@ curl http://localhost:8090/functions/order-total \
 
 `roundhouse check <config.yaml>` checks a config file and that its functions can run, and changes
 nothing. [`roundhouse.example.yaml`](roundhouse.example.yaml) shows every setting.
+
+## Run it in a container
+
+The image is published for x86_64 and aarch64 to the GitHub container registry. Binaries for both
+are on the [releases page](https://github.com/marshalyard/roundhouse/releases); they need glibc 2.36
+or newer, such as Debian 12 or Ubuntu 24.04. A Raspberry Pi has not been tested yet.
+
+```sh
+docker run -p 8090:8090 --stop-timeout 30 \
+  -v "$PWD/my-functions:/etc/roundhouse:ro" \
+  -v roundhouse-data:/var/lib/roundhouse \
+  ghcr.io/marshalyard/roundhouse:latest
+```
+
+`my-functions` holds `config.yaml` and the components that it names, as
+`/etc/roundhouse/<name>.wasm`.
+
+- The volume keeps compiled functions, so that later starts are faster. Nothing is lost without it.
+- It runs as user 65532, which must be able to read the files. It needs no capabilities, and works
+  with `--read-only`.
+- Stopping can take 25 seconds, so allow more than Docker's default of 10.
+- Reload with `docker kill -s HUP <container>`.
+- To build it yourself, run `docker build -t roundhouse .`.
 
 ## Calling a function
 
@@ -113,7 +136,8 @@ redirect is given to the function and not followed. One call has at most 10 requ
 more wait. HTTPS works with public certificate authorities only, not with a private one.
 
 Compiled functions are kept in `storage.path` and run without being checked again, so nobody but
-roundhouse may write there. It refuses to start if the permissions let others.
+roundhouse may write there. It refuses to start if the permissions let others. One that has not been
+used for `storage.compiled_ttl`, 7 days unless set, is removed. One that is loaded always stays.
 
 ## Operating
 
@@ -160,7 +184,7 @@ authority.
 
 ## Plan
 
-1. WebAssembly functions. Still missing: an image and binaries.
+1. WebAssembly functions. Working; still to be tested on a Raspberry Pi.
 2. Functions in containers, stopped when idle.
 3. Packages of source in different languages.
 

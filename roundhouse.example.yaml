@@ -8,6 +8,7 @@ server:
   # auth: { token: "${ROUNDHOUSE_TOKEN}" }  # default none; callers send it as Roundhouse-Token
 storage:
   path: ./target/storage        # default /var/lib/roundhouse; keeps compiled functions
+  compiled_ttl: 7d              # how long one is kept after it was last used
 # Off unless set. A span for each call goes to an OpenTelemetry collector, as OTLP over HTTP in JSON.
 # tracing:
 #   endpoint: http://collector:4318/v1/traces

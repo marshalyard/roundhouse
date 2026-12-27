@@ -3,10 +3,10 @@
 mod common;
 
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::TempDir;
 
@@ -318,16 +318,45 @@ fn a_compiled_function_is_kept_and_used_again() {
     drop(Roundhouse::run(&yaml));
     let files = compiled(storage.path());
     assert_eq!(files.len(), 1, "{files:?}");
-    let written = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
+    let written = std::fs::metadata(&files[0]).unwrap().ino();
     assert_eq!(Roundhouse::run(&yaml).get("/functions/f").status, 200);
     assert_eq!(compiled(storage.path()), files);
-    let again = std::fs::metadata(&files[0]).unwrap().modified().unwrap();
+    let again = std::fs::metadata(&files[0]).unwrap().ino();
     assert_eq!(again, written, "compiled twice");
 
     // As after an upgrade that cannot use it.
     std::fs::write(&files[0], "not a compiled function").unwrap();
     assert_eq!(Roundhouse::run(&yaml).get("/functions/f").status, 200);
     assert!(std::fs::metadata(&files[0]).unwrap().len() > 1000);
+}
+
+#[test]
+fn compiled_functions_go_when_unused_for_a_while() {
+    let storage = TempDir::new().unwrap();
+    let yaml = config(storage.path(), "", "", function())
+        .replace(" }\nfunctions", ", compiled_ttl: 1h }\nfunctions");
+    drop(Roundhouse::run(&yaml));
+    let used = compiled(storage.path());
+    let file = |name: String, hours: u64| {
+        let path = storage.path().join("compiled").join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(hours * 3600);
+        file.set_modified(then).unwrap();
+        path
+    };
+    let old = file("a".repeat(64), 2);
+    let unfinished = file("b".repeat(64) + ".7.part", 2);
+    let recent = file("c".repeat(64), 0);
+    let not_ours = file("notes.txt".into(), 2);
+    // Used now, though not lately.
+    let then = SystemTime::now() - Duration::from_secs(7200);
+    let own = std::fs::File::options().write(true).open(&used[0]).unwrap();
+    own.set_modified(then).unwrap();
+    let _roundhouse = Roundhouse::run(&yaml);
+    assert!(!old.exists() && !unfinished.exists());
+    assert!(recent.exists() && not_ours.exists() && used[0].exists());
+    let touched = std::fs::metadata(&used[0]).unwrap().modified().unwrap();
+    assert!(touched.elapsed().unwrap() < Duration::from_secs(60));
 }
 
 #[test]

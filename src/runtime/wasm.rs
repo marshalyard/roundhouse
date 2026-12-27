@@ -25,7 +25,7 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::{CallError, Function, Limits, Runtime, Spec, Task, Usage};
-use crate::config::{Origin, Source};
+use crate::config::{Origin, Source, Storage};
 use compiled::Compiled;
 use outgoing::Outgoing;
 use output::Output;
@@ -46,7 +46,7 @@ pub struct Wasm {
 impl Wasm {
     /// Has room for `calls` at once, using up to `memory` bytes each. Compiled functions are kept
     /// under `storage`, if there is one.
-    pub fn new(calls: u32, memory: usize, storage: Option<PathBuf>) -> Result<Self, String> {
+    pub fn new(calls: u32, memory: usize, storage: Option<&Storage>) -> Result<Self, String> {
         let mut pool = PoolingAllocationConfig::default();
         // A component is made of several modules, each with its own instance and tables.
         pool.total_component_instances(calls)
@@ -99,6 +99,12 @@ fn compile(engine: &Engine, bytes: &[u8]) -> Result<Component, String> {
 }
 
 impl Runtime for Wasm {
+    fn tidy(&self) {
+        if let Some(compiled) = &self.compiled {
+            compiled.tidy();
+        }
+    }
+
     fn prepare<'a>(&'a self, spec: &'a Spec) -> Task<'a, Result<Box<dyn Function>, String>> {
         Box::pin(async move {
             let Source::Wasm(path) = &spec.source;
