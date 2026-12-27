@@ -57,6 +57,17 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
                 Err(_) => "refused".to_string(),
             }
         }
+        // Passes an event on to an API, as a real function would, and crashes if that fails.
+        "/forward" => {
+            let url = request.uri().query().unwrap_or_default().to_string();
+            let id = request.headers()["ce-id"].clone();
+            let out = Request::post(url)
+                .header("idempotency-key", id)
+                .body(Body::empty())?;
+            let status = Client::new().send(out).await?.status();
+            assert!(!status.is_server_error(), "the API answered {status}");
+            return Ok(Response::builder().status(status).body(Body::empty())?);
+        }
         // Sends 30 requests at once and counts the answers.
         "/fetch-many" => {
             let url = request.uri().query().unwrap_or_default().to_string();
@@ -93,8 +104,11 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
             let method = request.method().to_string();
             let query = request.uri().query().map(str::to_string);
             let body = request.body_mut().str_contents().await?.to_string();
-            json!({ "method": method, "path": path, "query": query, "headers": headers, "body": body })
-                .to_string()
+            let seen = json!({ "method": method, "path": path, "query": query, "headers": headers, "body": body }).to_string();
+            if path == "/log" {
+                println!("{seen}");
+            }
+            seen
         }
     };
     Ok(Response::new(text.into()))

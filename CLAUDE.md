@@ -14,7 +14,10 @@ Run these before every commit:
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+POINTSMAN=<path of its binary> cargo test --test pointsman -- --ignored
 ```
+
+The last one delivers events with the real pointsman. CI runs it with a release.
 
 ## Rules
 

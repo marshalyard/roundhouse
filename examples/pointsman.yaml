@@ -1,0 +1,14 @@
+# pointsman's config for delivering events to the function in ../roundhouse.example.yaml.
+server:
+  listen: 127.0.0.1:8080
+storage:
+  path: ./target/pointsman
+destinations:
+  order-total:
+    url: http://127.0.0.1:8090/functions/order-total
+    concurrency: 4              # no more than the function's own, or some events wait for a retry
+    timeout: 5s                 # longer than the function's own, or it may run twice at once
+    # headers: { Roundhouse-Token: "${ROUNDHOUSE_TOKEN}" }  # if roundhouse has a token
+routes:
+  - match: { type: "order.*" }
+    to: [order-total]

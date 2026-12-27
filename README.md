@@ -61,6 +61,43 @@ The caller gets the function's own response, or:
 
 A call is stopped when its caller disconnects.
 
+## With pointsman
+
+[pointsman](https://github.com/marshalyard/pointsman) stores an event, answers at once, and delivers
+it to the function, trying again if that fails. With roundhouse running as above, and from the same
+directory:
+
+```sh
+pointsman run examples/pointsman.yaml
+```
+
+```sh
+curl -i http://localhost:8080/events \
+  -H 'ce-specversion: 1.0' -H 'ce-id: 1' -H 'ce-source: /shop' -H 'ce-type: order.created' \
+  -H 'content-type: application/json' \
+  -d '{"items":[{"price":5,"quantity":2}]}'
+```
+
+pointsman answers `202`. What happens next depends on the status that it gets from roundhouse:
+
+| Status | The event |
+|---|---|
+| 2xx | is done |
+| 408, 429, 5xx, or no answer | is tried again, 25 times over about an hour unless set otherwise |
+| anything else | goes to pointsman's dead letters at once, which nothing replays yet |
+
+So a function that fails for a reason that may pass should crash or answer 5xx, and one that will
+never accept the event should answer 4xx. Take care with these:
+
+- **A function may run more than once for one event**, for instance if roundhouse stops during a call.
+  Pass the event's `ce-source` and `ce-id` to the API you call, so that it can tell.
+- **Set the destination's `concurrency`** to no more than the function's, which is 4 unless set.
+  pointsman's own default is 32, and each `429` uses up one of the attempts.
+- **Keep the destination's `timeout` longer** than the function's, or the event is sent again while the
+  first call still runs.
+- **Deploy a function before its route.** An event for an unknown function, or with a wrong token, is a
+  dead letter.
+
 ## Writing a function
 
 A function is a WebAssembly component that exports `wasi:http/incoming-handler` 0.2. In Rust,

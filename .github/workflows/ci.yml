@@ -26,6 +26,17 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # A release, as users have. The checksum is the one in its SHA256SUMS.
+      - name: Test with pointsman
+        env:
+          VERSION: 0.2.3
+          SHA256: fe4a9a6656280a4b20be78cafb60bf4e4b720fd1f42c392548dee50e7b6430a2
+        run: |
+          name=pointsman-$VERSION-x86_64-linux
+          curl -sSfLO "https://github.com/marshalyard/pointsman/releases/download/v$VERSION/$name.tar.gz"
+          echo "$SHA256  $name.tar.gz" | sha256sum --check
+          tar -xzf "$name.tar.gz"
+          POINTSMAN=$PWD/$name/pointsman cargo test --test pointsman -- --ignored
 
   deny:
     name: cargo deny
