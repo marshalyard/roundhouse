@@ -5,6 +5,8 @@ pub mod wasm;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,8 +25,27 @@ pub trait Runtime: Send + Sync {
 
 /// A function that is ready to be called.
 pub trait Function: Send + Sync {
-    /// Makes one call. Dropping the task stops the work.
-    fn call(&self, request: Request<Bytes>) -> Task<'_, Result<Response<Bytes>, CallError>>;
+    /// Makes one call, recording in `usage` what it takes. Dropping the task stops the work.
+    fn call(
+        &self,
+        request: Request<Bytes>,
+        usage: Arc<Usage>,
+    ) -> Task<'_, Result<Response<Bytes>, CallError>>;
+}
+
+/// What a call has used. Kept up to date while it runs, so that it is known however it ends.
+#[derive(Debug, Default)]
+pub struct Usage(AtomicUsize);
+
+impl Usage {
+    /// The most memory it had at once, in bytes.
+    pub fn peak_memory(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn memory(&self, now: usize) {
+        self.0.fetch_max(now, Ordering::Relaxed);
+    }
 }
 
 /// A function to prepare.
@@ -53,4 +74,14 @@ pub enum CallError {
     Crashed(String),
     TimedOut,
     ResponseTooLarge,
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Crashed(reason) => write!(f, "failed: {reason}"),
+            Self::TimedOut => f.write_str("stopped: it took too long"),
+            Self::ResponseTooLarge => f.write_str("stopped: its response is too large"),
+        }
+    }
 }

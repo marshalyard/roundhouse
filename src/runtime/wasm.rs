@@ -24,7 +24,7 @@ use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
-use super::{CallError, Function, Limits, Runtime, Spec, Task};
+use super::{CallError, Function, Limits, Runtime, Spec, Task, Usage};
 use crate::config::{Origin, Source};
 use compiled::Compiled;
 use outgoing::Outgoing;
@@ -112,7 +112,7 @@ impl Runtime for Wasm {
                 limits: spec.limits,
             };
             // Finds out now, rather than at the first call, whether it fits the limits.
-            let mut store = function.store();
+            let mut store = function.store(Arc::default());
             let start = function.pre.instantiate_async(&mut store);
             match tokio::time::timeout(spec.limits.time, start).await {
                 Ok(Ok(_)) => {}
@@ -133,11 +133,15 @@ struct WasmFunction {
 }
 
 impl Function for WasmFunction {
-    fn call(&self, request: Request<Bytes>) -> Task<'_, Result<Response<Bytes>, CallError>> {
+    fn call(
+        &self,
+        request: Request<Bytes>,
+        usage: Arc<Usage>,
+    ) -> Task<'_, Result<Response<Bytes>, CallError>> {
         Box::pin(async move {
             // Stops a function that waits. One that is busy gives way at every turn, and so is
             // stopped here too.
-            tokio::time::timeout(self.limits.time, self.run(request))
+            tokio::time::timeout(self.limits.time, self.run(request, usage))
                 .await
                 .unwrap_or(Err(CallError::TimedOut))
         })
@@ -145,7 +149,7 @@ impl Function for WasmFunction {
 }
 
 impl WasmFunction {
-    fn store(&self) -> Store<State> {
+    fn store(&self, usage: Arc<Usage>) -> Store<State> {
         let output = Output::new(self.name.clone());
         let mut table = ResourceTable::new();
         table.set_max_capacity(HANDLES);
@@ -162,6 +166,7 @@ impl WasmFunction {
             memory: Memory {
                 used: 0,
                 limit: self.limits.memory,
+                usage,
             },
         };
         let mut store = Store::new(self.pre.engine(), state);
@@ -171,9 +176,13 @@ impl WasmFunction {
         store
     }
 
-    async fn run(&self, request: Request<Bytes>) -> Result<Response<Bytes>, CallError> {
+    async fn run(
+        &self,
+        request: Request<Bytes>,
+        usage: Arc<Usage>,
+    ) -> Result<Response<Bytes>, CallError> {
         let crashed = |error: wasmtime::Error| CallError::Crashed(error.root_cause().to_string());
-        let mut store = self.store();
+        let mut store = self.store(usage);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let request = request.map(|body| Full::new(body).map_err(no_error));
         let mut http = store.data_mut().http();
@@ -252,6 +261,7 @@ impl WasiHttpView for State {
 struct Memory {
     used: usize,
     limit: usize,
+    usage: Arc<Usage>,
 }
 
 impl ResourceLimiter for Memory {
@@ -265,6 +275,7 @@ impl ResourceLimiter for Memory {
         let fits = used <= self.limit;
         if fits {
             self.used = used;
+            self.usage.memory(used);
         }
         Ok(fits)
     }

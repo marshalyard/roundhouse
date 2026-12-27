@@ -2,23 +2,27 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, HOST, RETRY_AFTER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
+use http::header::{
+    ALLOW, CONNECTION, CONTENT_TYPE, HOST, RETRY_AFTER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 use crate::config;
+use crate::metrics::{Ended, Metrics};
 use crate::runtime::{CallError, Function};
 
 /// Functions are called at this followed by their name.
@@ -26,7 +30,7 @@ const PATH: &str = "/functions/";
 /// Holds the token. Not `Authorization`, which is the client's and reaches the function.
 const TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
 /// Further connections wait to be accepted.
-const MAX_CONNECTIONS: usize = 512;
+const MAX_CONNECTIONS: u32 = 512;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounds the request line and headers.
@@ -64,6 +68,7 @@ impl Hosted {
 struct State {
     config: config::Server,
     functions: BTreeMap<String, Hosted>,
+    metrics: Metrics,
     /// One for each call that may still start, of all functions together.
     free: Semaphore,
 }
@@ -72,12 +77,14 @@ impl Server {
     pub async fn bind(
         config: config::Server,
         functions: BTreeMap<String, Hosted>,
+        metrics: Metrics,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen).await?;
         let free = Semaphore::new(config.max_concurrency as usize);
         let state = Arc::new(State {
             config,
             functions,
+            metrics,
             free,
         });
         Ok(Self { listener, state })
@@ -87,14 +94,24 @@ impl Server {
         self.listener.local_addr()
     }
 
-    /// Accepts connections until the task is dropped.
-    pub async fn run(self) {
-        let free = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    /// Accepts connections until `stop` completes, then returns once the requests already in
+    /// progress have been answered.
+    pub async fn run_until(self, stop: impl Future<Output = ()>) {
+        let free = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
+        let (stopping, stopped) = watch::channel(false);
+        let mut stop = std::pin::pin!(stop);
         loop {
-            let permit = free.clone().acquire_owned().await;
-            match self.listener.accept().await {
+            let accepted = async {
+                let permit = free.clone().acquire_owned().await;
+                (permit, self.listener.accept().await)
+            };
+            let (permit, accepted) = tokio::select! {
+                accepted = accepted => accepted,
+                () = &mut stop => break,
+            };
+            match accepted {
                 Ok((stream, _)) => {
-                    let connection = serve(stream, self.state.clone());
+                    let connection = serve(stream, self.state.clone(), stopped.clone());
                     tokio::spawn(async move {
                         connection.await;
                         drop(permit);
@@ -107,55 +124,89 @@ impl Server {
                 }
             }
         }
+        // Closed first, so that new callers are refused rather than left waiting.
+        drop(self.listener);
+        let _ = stopping.send(true);
+        let _ = free.acquire_many(MAX_CONNECTIONS).await;
     }
 }
 
-async fn serve(stream: TcpStream, state: Arc<State>) {
+async fn serve(stream: TcpStream, state: Arc<State>, mut stopping: watch::Receiver<bool>) {
     let service = service_fn(move |request| {
         let state = state.clone();
-        async move { Ok::<_, Infallible>(handle(&state, request).await.map(Full::new)) }
+        async move { Ok::<_, Infallible>(respond(&state, request).await.map(Full::new)) }
     });
-    // An error here is the client going away or not speaking HTTP.
-    let _ = http1::Builder::new()
+    let mut builder = http1::Builder::new();
+    builder
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .max_buf_size(MAX_HEAD)
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
+        .max_buf_size(MAX_HEAD);
+    let mut connection = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
+    // An error here is the client going away or not speaking HTTP.
+    tokio::select! {
+        _ = connection.as_mut() => {}
+        _ = stopping.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+async fn respond(state: &State, request: Request<Incoming>) -> Response<Bytes> {
+    let path = request.uri().path();
+    if !matches!(path, "/healthz" | "/readyz" | "/metrics") {
+        return handle(state, request).await;
+    }
+    if request.method() != Method::GET {
+        let answer = answer(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
+        return with(answer, ALLOW, "GET");
+    }
+    if path == "/metrics" {
+        let answer = Response::new(state.metrics.render().into());
+        return with(answer, CONTENT_TYPE, "text/plain; version=0.0.4");
+    }
+    // Ready as soon as it listens: every function is loaded before that.
+    answer(StatusCode::OK, "ok")
 }
 
 async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
+    // For requests that reach no function. The name is not counted, as anyone can make them up.
+    let refuse = |status: StatusCode, text| {
+        state.metrics.refused(status.as_u16());
+        answer(status, text)
+    };
     let (mut head, body) = request.into_parts();
     let Some((name, uri)) = target(&head.uri) else {
-        return answer(StatusCode::NOT_FOUND, "call /functions/<name>");
+        return refuse(StatusCode::NOT_FOUND, "call /functions/<name>");
     };
     if let Some(token) = &state.config.token {
         if !carries(&head.headers, token) {
-            return answer(
+            return refuse(
                 StatusCode::UNAUTHORIZED,
                 "a valid Roundhouse-Token is needed",
             );
         }
     }
     let Some(hosted) = state.functions.get(&name) else {
-        return answer(StatusCode::NOT_FOUND, "no such function");
+        return refuse(StatusCode::NOT_FOUND, "no such function");
     };
 
     let body = Limited::new(body, state.config.max_request_size).collect();
     let body = match tokio::time::timeout(BODY_TIMEOUT, body).await {
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(problem)) if problem.is::<LengthLimitError>() => {
-            let answer = answer(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+            let answer = refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
             return with(answer, CONNECTION, "close");
         }
-        Ok(Err(_)) => return answer(StatusCode::BAD_REQUEST, "the body could not be read"),
+        Ok(Err(_)) => return refuse(StatusCode::BAD_REQUEST, "the body could not be read"),
         Err(_) => {
-            let answer = answer(StatusCode::REQUEST_TIMEOUT, "the body took too long");
+            let answer = refuse(StatusCode::REQUEST_TIMEOUT, "the body took too long");
             return with(answer, CONNECTION, "close");
         }
     };
 
     let (Ok(_one), Ok(_all)) = (hosted.free.try_acquire(), state.free.try_acquire()) else {
+        state.metrics.throttled(&name);
         let answer = answer(StatusCode::TOO_MANY_REQUESTS, "too many calls are running");
         return with(answer, RETRY_AFTER, "1");
     };
@@ -167,22 +218,36 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
     // Only HTTP/1.0 clients leave it out, and a function always has a host to read.
     let host = head.headers.entry(HOST);
     host.or_insert(HeaderValue::from_static("localhost"));
-    match hosted.function.call(Request::from_parts(head, body)).await {
-        Ok(response) => response,
-        Err(CallError::Crashed(reason)) => {
-            // For whoever runs the function. The caller may be anyone.
-            eprintln!("{name}: failed: {reason}");
-            answer(StatusCode::INTERNAL_SERVER_ERROR, "the function failed")
+    let mut call = state.metrics.start(&name);
+    let request = Request::from_parts(head, body);
+    let (ended, response) = match hosted.function.call(request, call.usage.clone()).await {
+        Ok(response) if response.status().is_server_error() => (Ended::Error, response),
+        Ok(response) => (Ended::Ok, response),
+        Err(problem) => {
+            let (ended, status, text) = match &problem {
+                CallError::Crashed(_) => (
+                    Ended::Crashed,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the function failed",
+                ),
+                CallError::TimedOut => (
+                    Ended::TimedOut,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "the function took too long",
+                ),
+                CallError::ResponseTooLarge => (
+                    Ended::TooLarge,
+                    StatusCode::BAD_GATEWAY,
+                    "the response is too large",
+                ),
+            };
+            // The reason is for whoever runs the function. The caller may be anyone.
+            eprintln!("{name}: {problem}");
+            (ended, answer(status, text))
         }
-        Err(CallError::TimedOut) => {
-            eprintln!("{name}: stopped: it took too long");
-            answer(StatusCode::GATEWAY_TIMEOUT, "the function took too long")
-        }
-        Err(CallError::ResponseTooLarge) => {
-            eprintln!("{name}: stopped: its response is too large");
-            answer(StatusCode::BAD_GATEWAY, "the response is too large")
-        }
-    }
+    };
+    call.ended = ended;
+    response
 }
 
 /// The function that is called, and the address as it sees it: what follows its name.

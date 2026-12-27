@@ -43,7 +43,7 @@ pub fn shared_storage() -> &'static Path {
 }
 
 pub struct Roundhouse {
-    child: Child,
+    pub child: Child,
     pub address: String,
     pub lines: Arc<Mutex<Vec<String>>>,
     _dir: TempDir,
@@ -125,6 +125,10 @@ impl Roundhouse {
             function_settings,
             function(),
         ))
+    }
+
+    pub fn metrics(&self) -> String {
+        self.get("/metrics").body
     }
 
     pub fn open(&self, request: &str) -> TcpStream {

@@ -115,10 +115,30 @@ more wait. HTTPS works with public certificate authorities only, not with a priv
 Compiled functions are kept in `storage.path` and run without being checked again, so nobody but
 roundhouse may write there. It refuses to start if the permissions let others.
 
+## Operating
+
+- `GET /healthz` and `GET /readyz` answer `200` while roundhouse serves. It loads every function
+  before it listens, so it is ready as soon as it answers.
+- `GET /metrics` is in the Prometheus format. These three need no token, so limit who can reach them.
+- On `SIGTERM` or `SIGINT` it refuses new callers, lets running calls finish and exits. After 25
+  seconds, or a second signal, it cuts them off. pointsman sends such an event again.
+
+| Metric | For each function |
+|---|---|
+| `roundhouse_calls_total` | calls, by `result`: `ok`, `error` (it answered 5xx), `crashed`, `timed_out`, `too_large` or `cancelled` (the caller left) |
+| `roundhouse_call_seconds` | how long calls ran, as a histogram |
+| `roundhouse_call_peak_memory_bytes` | the most memory each call used, as a histogram |
+| `roundhouse_calls_running` | calls running now |
+| `roundhouse_throttled_total` | calls answered `429` |
+| `roundhouse_prepare_seconds` | how long it took to load |
+
+`roundhouse_refused_requests_total` counts requests that reached no function, by status. What a
+function used is in the same numbers: calls, run time and memory, failed calls included. They start
+again from zero when roundhouse restarts.
+
 ## Plan
 
-1. WebAssembly functions. Still missing: reloading the config, a clean shutdown, health and metrics
-   endpoints, and an image.
+1. WebAssembly functions. Still missing: reloading the config, traces, and an image.
 2. Functions in containers, stopped when idle.
 3. Packages of source in different languages.
 
