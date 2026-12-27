@@ -9,34 +9,18 @@ use serde::Deserialize;
 use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
 use telegraph::guard::Settings;
+use telegraph::tenant::{key, DEFAULT};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub server: Server,
     pub storage: Storage,
-    /// By their [`key`].
+    /// By their [`key`], as in `shop/resize`.
     pub functions: BTreeMap<String, Function>,
     /// Who asks it who may call. Without it, anyone with the token may, if one is set.
     pub stationmaster: Option<Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
-}
-
-/// Owns the functions for which no tenant is named.
-pub const DEFAULT_TENANT: &str = "default";
-
-/// What a function is known by here: its name, after that of its tenant if it is not the default one,
-/// as in `shop/resize`.
-pub fn key(tenant: &str, function: &str) -> String {
-    match tenant {
-        DEFAULT_TENANT => function.into(),
-        _ => format!("{tenant}/{function}"),
-    }
-}
-
-/// The tenant and the name of a function.
-pub fn parts(key: &str) -> (&str, &str) {
-    key.split_once('/').unwrap_or((DEFAULT_TENANT, key))
 }
 
 #[derive(Debug, Clone)]
@@ -224,13 +208,13 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     };
     let defaults = limits(&mut check, "defaults", file.defaults, builtin);
     let stationmaster = check.stationmaster(file.stationmaster);
-    let mut all = vec![(DEFAULT_TENANT.to_string(), String::new(), file.functions)];
+    let mut all = vec![(DEFAULT.to_string(), String::new(), file.functions)];
     for (tenant, file) in file.tenants {
         let at = format!("tenants.{tenant}");
-        if tenant == DEFAULT_TENANT {
+        if tenant == DEFAULT {
             check.fail(&at, "its functions are those outside of `tenants`");
         }
-        named(&mut check, &at, &tenant);
+        check.short_name(&at, &tenant);
         all.push((tenant, format!("{at}."), file.functions));
     }
     if all.iter().all(|(_, _, functions)| functions.is_empty()) {
@@ -327,15 +311,6 @@ fn origin(check: &mut Check, field: &str, raw: &str) -> Option<Origin> {
     origin
 }
 
-/// Names are part of an address, and may have to name a host or a container one day.
-fn named(check: &mut Check, at: &str, name: &str) {
-    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-    if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
-        let problem = "a name is up to 63 lowercase letters, digits and `-`";
-        check.fail(at, problem);
-    }
-}
-
 fn function(
     check: &mut Check,
     at: &str,
@@ -343,7 +318,7 @@ fn function(
     raw: FunctionFile,
     defaults: Limits,
 ) -> Option<Function> {
-    named(check, at, name);
+    check.short_name(at, name);
     let own = LimitsFile {
         timeout: raw.timeout,
         memory: raw.memory,

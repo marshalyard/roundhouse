@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use telegraph::guard::Guard;
 use telegraph::metrics::Text;
+use telegraph::tenant::parts;
 
-use crate::config::parts;
 use crate::runtime::Usage;
 
 /// How a call ended.

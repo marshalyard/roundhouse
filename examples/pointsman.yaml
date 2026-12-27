@@ -8,7 +8,8 @@ destinations:
     url: http://127.0.0.1:8090/functions/order-total
     concurrency: 4              # no more than the function's own, or some events wait for a retry
     timeout: 5s                 # longer than the function's own, or it may run twice at once
-    # headers: { Roundhouse-Token: "${ROUNDHOUSE_TOKEN}" }  # if roundhouse has a token
+    # sign_for: roundhouse      # if stationmaster decides who may call; needs pointsman 0.4
+    # headers: { Roundhouse-Token: "${ROUNDHOUSE_TOKEN}" }  # if roundhouse has a token instead
 routes:
   - match: { type: "order.*" }
     to: [order-total]

@@ -19,14 +19,14 @@ hyper = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.5.0" }
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.6.1" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 wasmtime = { version = "48", default-features = false, features = ["async", "component-model", "cranelift", "parallel-compilation", "pooling-allocator", "runtime", "std"] }
 wasmtime-wasi = { version = "48", default-features = false, features = ["p2"] }
 wasmtime-wasi-http = { version = "48", default-features = false, features = ["default-send-request", "p2"] }
 
 [dev-dependencies]
-telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.5.0", features = ["testing"] }
+telegraph = { git = "https://github.com/marshalyard/telegraph", tag = "v0.6.1", features = ["testing"] }
 tempfile = "3"
 
 # Compiling a function is far too slow in the tests without this.

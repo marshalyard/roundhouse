@@ -115,7 +115,7 @@ A caller signs a token with its own key and sends it as `Marshalyard-Token`. The
   it call everything. Remove it once `roundhouse_old_token_requests_total` stands still.
 - `storage.path` now also holds roundhouse's private key, `identity.key`. If it is lost, register the new one.
 
-pointsman cannot sign its deliveries yet, so it still needs the old token.
+pointsman signs its deliveries, and they need no policy. See [below](#with-pointsman).
 
 ## With pointsman
 
@@ -151,6 +151,9 @@ never accept the event should answer 4xx. Take care with these:
   pointsman's own default is 32, and each `429` uses up one of the attempts.
 - **Keep the destination's `timeout` longer** than the function's, or the event is sent again while the
   first call still runs.
+- **If stationmaster decides who may call,** connect pointsman to it too, and set `sign_for: roundhouse` on the
+  destination. This needs pointsman 0.4 or later. Before that, or with only a token in `server.auth`, add the
+  header `Roundhouse-Token` to the destination.
 - **Deploy a function before its route.** An event for an unknown function, or with a wrong token, is a
   dead letter.
 

@@ -18,16 +18,16 @@ use telegraph::guard::Guard;
 use telegraph::identity::{take, Name};
 use telegraph::live::Live;
 use telegraph::server::{answer, operate, read, same_token, serve, with, Reply};
+use telegraph::tenant::{key, split_path};
 use telegraph::trace::{self, Active, Context, Kind, Tracer};
 use tokio::net::TcpListener;
 
-use crate::config::{self, key, DEFAULT_TENANT};
+use crate::config;
 use crate::metrics::{Ended, Metrics};
 use crate::runtime::{CallError, Function};
 
 /// Functions are called at this followed by their name. Those of a tenant have it before this.
 const PATH: &str = "/functions/";
-const TENANTS: &str = "/tenants/";
 /// Holds the token. Not `Authorization`, which is the client's and reaches the function.
 const TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
@@ -381,10 +381,7 @@ fn failed_with(status: StatusCode) -> Option<String> {
 
 /// The tenant and the function that is called, and the address as it sees it: what follows its name.
 fn target(uri: &Uri) -> Option<(String, String, Uri)> {
-    let (tenant, rest) = match uri.path().strip_prefix(TENANTS) {
-        Some(rest) => rest.split_at_checked(rest.find('/')?)?,
-        None => (DEFAULT_TENANT, uri.path()),
-    };
+    let (tenant, rest) = split_path(uri.path())?;
     let rest = rest.strip_prefix(PATH)?;
     let (name, path) = match rest.find('/') {
         Some(at) => rest.split_at(at),
