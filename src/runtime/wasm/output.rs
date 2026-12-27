@@ -32,6 +32,14 @@ impl Output {
             full: false,
         })))
     }
+
+    /// Logs a line of our own among the function's, counted like them, as it may cause many.
+    pub(super) fn note(&self, line: &str) {
+        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.finish();
+        lines.add(line.as_bytes());
+        lines.add(b"\n");
+    }
 }
 
 impl Lines {

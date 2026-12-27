@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{Request, Response};
 
-use crate::config::Source;
+use crate::config::{Origin, Source};
 
 /// An `async fn` of a trait whose implementations are chosen while running.
 pub type Task<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -33,6 +33,8 @@ pub struct Spec {
     pub name: String,
     pub source: Source,
     pub env: BTreeMap<String, String>,
+    /// Where it may send HTTP requests. Every other request is refused.
+    pub allow_http: Vec<Origin>,
     pub limits: Limits,
 }
 

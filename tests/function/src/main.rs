@@ -57,6 +57,27 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
                 Err(_) => "refused".to_string(),
             }
         }
+        // Sends 30 requests at once and counts the answers.
+        "/fetch-many" => {
+            let url = request.uri().query().unwrap_or_default().to_string();
+            let client = Client::new();
+            let all: Vec<_> = (0..30)
+                .map(|_| {
+                    let (url, client) = (url.clone(), client.clone());
+                    wstd::runtime::spawn(async move {
+                        let out = Request::get(url).body(Body::empty())?;
+                        let mut response = client.send(out).await?;
+                        response.body_mut().contents().await?;
+                        Ok::<_, Error>(())
+                    })
+                })
+                .collect();
+            let mut answered = 0;
+            for one in all {
+                answered += usize::from(one.await.is_ok());
+            }
+            answered.to_string()
+        }
         "/teapot" => {
             return Ok(Response::builder()
                 .status(StatusCode::IM_A_TEAPOT)

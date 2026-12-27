@@ -1,13 +1,13 @@
 //! Runs WebAssembly components that export `wasi:http/incoming-handler`, with Wasmtime.
 //!
-//! Every call gets a fresh instance, which has no files, no sockets, no way to send requests and
-//! only its own environment variables.
+//! Every call gets a fresh instance, which has no files, no sockets and only its own environment
+//! variables. It can send requests only to the addresses it is allowed.
 
 mod compiled;
+mod outgoing;
 mod output;
 
 use std::convert::Infallible;
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,13 +22,12 @@ use wasmtime::{
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
-use wasmtime_wasi_http::{
-    Error, RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
-};
+use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::{CallError, Function, Limits, Runtime, Spec, Task};
-use crate::config::Source;
+use crate::config::{Origin, Source};
 use compiled::Compiled;
+use outgoing::Outgoing;
 use output::Output;
 
 /// How long a busy function runs before others get a turn.
@@ -109,6 +108,7 @@ impl Runtime for Wasm {
                 pre,
                 name: spec.name.as_str().into(),
                 env: spec.env.clone().into_iter().collect(),
+                allow_http: spec.allow_http.as_slice().into(),
                 limits: spec.limits,
             };
             // Finds out now, rather than at the first call, whether it fits the limits.
@@ -128,6 +128,7 @@ struct WasmFunction {
     pre: ProxyPre<State>,
     name: Arc<str>,
     env: Vec<(String, String)>,
+    allow_http: Arc<[Origin]>,
     limits: Limits,
 }
 
@@ -151,12 +152,12 @@ impl WasmFunction {
         let wasi = WasiCtx::builder()
             .envs(&self.env)
             .stdout(output.clone())
-            .stderr(output)
+            .stderr(output.clone())
             .build();
         let state = State {
             wasi,
             http: WasiHttpCtx::new(),
-            hooks: NoRequests,
+            outgoing: Outgoing::new(self.allow_http.clone(), output),
             table,
             memory: Memory {
                 used: 0,
@@ -223,7 +224,7 @@ fn no_error(never: Infallible) -> Error {
 struct State {
     wasi: WasiCtx,
     http: WasiHttpCtx,
-    hooks: NoRequests,
+    outgoing: Outgoing,
     table: ResourceTable,
     memory: Memory,
 }
@@ -242,27 +243,8 @@ impl WasiHttpView for State {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: &mut self.hooks,
+            hooks: &mut self.outgoing,
         }
-    }
-}
-
-/// Refuses every request a function tries to send.
-struct NoRequests;
-
-type Sent = (
-    Response<WasiBody>,
-    Box<dyn Future<Output = Result<(), Error>> + Send>,
-);
-
-impl WasiHttpHooks for NoRequests {
-    fn send_request(
-        &mut self,
-        _request: Request<WasiBody>,
-        _options: Option<RequestOptions>,
-        _done: Box<dyn Future<Output = Result<(), Error>> + Send>,
-    ) -> Box<dyn Future<Output = Result<Sent, Error>> + Send> {
-        Box::new(async { Err(Error::HttpRequestDenied) })
     }
 }
 

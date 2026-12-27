@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use roundhouse::config::Config;
 use roundhouse::runtime::wasm::Wasm;
-use roundhouse::runtime::{Function, Limits, Runtime, Spec};
-use roundhouse::server::Server;
+use roundhouse::runtime::{Limits, Runtime, Spec};
+use roundhouse::server::{Hosted, Server};
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
 
@@ -45,10 +45,7 @@ fn load(path: &str) -> Result<Config, String> {
 }
 
 /// Loads every function, keeping what is compiled only if `keep` is set.
-async fn prepare(
-    config: &Config,
-    keep: bool,
-) -> Result<BTreeMap<String, Box<dyn Function>>, String> {
+async fn prepare(config: &Config, keep: bool) -> Result<BTreeMap<String, Hosted>, String> {
     let memory = config.functions.values().map(|f| f.memory).max();
     let storage = keep.then(|| config.storage.clone());
     let wasm = Wasm::new(config.server.max_concurrency, memory.unwrap_or(0), storage)?;
@@ -58,6 +55,7 @@ async fn prepare(
             name: name.clone(),
             source: function.source.clone(),
             env: function.env.clone(),
+            allow_http: function.allow_http.clone(),
             limits: Limits {
                 time: function.timeout,
                 memory: function.memory,
@@ -66,7 +64,8 @@ async fn prepare(
         };
         let prepared = wasm.prepare(&spec).await;
         let prepared = prepared.map_err(|problem| format!("function `{name}`: {problem}"))?;
-        functions.insert(name.clone(), prepared);
+        let hosted = Hosted::new(prepared, function.concurrency);
+        functions.insert(name.clone(), hosted);
     }
     Ok(functions)
 }

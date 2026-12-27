@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use http::Uri;
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
@@ -32,6 +33,39 @@ pub struct Function {
     pub timeout: Duration,
     /// The most memory one call may use, in bytes.
     pub memory: usize,
+    /// Calls at once.
+    pub concurrency: u32,
+    /// Where it may send HTTP requests.
+    pub allow_http: Vec<Origin>,
+}
+
+/// The part of a URL that says which server it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    https: bool,
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    /// `None` if `uri` is not a plain `http` or `https` address.
+    pub fn of(uri: &Uri) -> Option<Self> {
+        let https = match uri.scheme_str()? {
+            "https" => true,
+            "http" => false,
+            _ => return None,
+        };
+        let authority = uri.authority()?;
+        // `a@b` is for `b`, but not everything that reads it may agree.
+        if authority.as_str().contains('@') {
+            return None;
+        }
+        Some(Self {
+            https,
+            host: authority.host().to_ascii_lowercase(),
+            port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
+        })
+    }
 }
 
 /// What to run, and so which runtime runs it.
@@ -63,7 +97,7 @@ struct File {
     #[serde(default)]
     storage: StorageFile,
     #[serde(default)]
-    defaults: Limits,
+    defaults: LimitsFile,
     functions: BTreeMap<String, FunctionFile>,
 }
 
@@ -91,12 +125,21 @@ struct StorageFile {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Limits {
+struct LimitsFile {
     timeout: Option<String>,
     memory: Option<String>,
+    concurrency: Option<u32>,
 }
 
-// `Limits` is not flattened into this, as that would let unknown fields through.
+/// What `defaults` and then a function may set.
+#[derive(Clone, Copy)]
+struct Limits {
+    timeout: Duration,
+    memory: usize,
+    concurrency: u32,
+}
+
+// `LimitsFile` is not flattened into this, as that would let unknown fields through.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FunctionFile {
@@ -104,8 +147,11 @@ struct FunctionFile {
     component: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_http: Vec<String>,
     timeout: Option<String>,
     memory: Option<String>,
+    concurrency: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -135,7 +181,11 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         "/var/lib/roundhouse".into(),
         |text| Ok(PathBuf::from(text)),
     );
-    let builtin = (Duration::from_secs(3), 64 << 20);
+    let builtin = Limits {
+        timeout: Duration::from_secs(3),
+        memory: 64 << 20,
+        concurrency: 4,
+    };
     let defaults = check.limits("defaults", file.defaults, builtin);
     if file.functions.is_empty() {
         check.fail("functions", "at least one function is needed");
@@ -240,26 +290,46 @@ impl Check<'_> {
         }
     }
 
-    fn limits(&mut self, at: &str, raw: Limits, base: (Duration, usize)) -> (Duration, usize) {
+    fn limits(&mut self, at: &str, raw: LimitsFile, base: Limits) -> Limits {
         let field = format!("{at}.timeout");
-        let timeout = self.value(&field, raw.timeout, base.0, duration);
+        let timeout = self.value(&field, raw.timeout, base.timeout, duration);
         if timeout.is_zero() {
             self.fail(&field, "must be longer than zero");
         }
         let field = format!("{at}.memory");
-        let memory = self.value(&field, raw.memory, base.1, size);
+        let memory = self.value(&field, raw.memory, base.memory, size);
         if memory > MOST_MEMORY {
             self.fail(&field, "must be at most 4GiB");
         }
-        (timeout, memory)
+        let concurrency = raw.concurrency.unwrap_or(base.concurrency);
+        if concurrency == 0 {
+            self.fail(&format!("{at}.concurrency"), "must be at least 1");
+        }
+        Limits {
+            timeout,
+            memory,
+            concurrency,
+        }
     }
 
-    fn function(
-        &mut self,
-        name: &str,
-        raw: FunctionFile,
-        defaults: (Duration, usize),
-    ) -> Option<Function> {
+    fn origin(&mut self, field: &str, raw: &str) -> Option<Origin> {
+        let text = self.text(field, raw)?;
+        let uri: Option<Uri> = text.parse().ok();
+        let origin = uri.and_then(|uri| {
+            let origin = Origin::of(&uri)?;
+            // A path or a pattern would look like it limits or widens what is allowed.
+            let plain = |c: char| c.is_ascii_alphanumeric() || "-._:[]".contains(c);
+            let whole = uri.path() == "/" && uri.query().is_none();
+            (whole && origin.host.chars().all(plain)).then_some(origin)
+        });
+        if origin.is_none() {
+            let problem = format!("`{raw}` is not an address such as https://api.example.com");
+            self.fail(field, &problem);
+        }
+        origin
+    }
+
+    fn function(&mut self, name: &str, raw: FunctionFile, defaults: Limits) -> Option<Function> {
         let at = format!("functions.{name}");
         // Names are part of an address, and may have to name a host or a container one day.
         let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
@@ -267,11 +337,17 @@ impl Check<'_> {
             let problem = "a name is up to 63 lowercase letters, digits and `-`";
             self.fail(&at, problem);
         }
-        let limits = Limits {
+        let limits = LimitsFile {
             timeout: raw.timeout,
             memory: raw.memory,
+            concurrency: raw.concurrency,
         };
-        let (timeout, memory) = self.limits(&at, limits, defaults);
+        let limits = self.limits(&at, limits, defaults);
+        let field = format!("{at}.allow_http");
+        let allow_http = raw.allow_http.iter();
+        let allow_http = allow_http
+            .filter_map(|raw| self.origin(&field, raw))
+            .collect();
         let mut env = BTreeMap::new();
         for (name, value) in raw.env {
             let field = format!("{at}.env.{name}");
@@ -295,8 +371,10 @@ impl Check<'_> {
         Some(Function {
             source,
             env,
-            timeout,
-            memory,
+            timeout: limits.timeout,
+            memory: limits.memory,
+            concurrency: limits.concurrency,
+            allow_http,
         })
     }
 }

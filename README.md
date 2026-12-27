@@ -54,7 +54,7 @@ The caller gets the function's own response, or:
 | 404 | no such function |
 | 408 | the request's body took over 30 seconds to arrive |
 | 413 | the request is larger than `max_request_size` |
-| 429 | `max_concurrency` calls are running; `Retry-After` says when to try again |
+| 429 | as many calls are running as the function's `concurrency` or `max_concurrency` allows; `Retry-After` says when to try again |
 | 500 | the function crashed, ran out of memory or did not answer |
 | 502 | its response is larger than `max_response_size` |
 | 504 | it ran longer than its `timeout` |
@@ -66,17 +66,22 @@ A call is stopped when its caller disconnects.
 A function is a WebAssembly component that exports `wasi:http/incoming-handler` 0.2. In Rust,
 [wstd](https://crates.io/crates/wstd) makes one from an `async fn`.
 
-Each call gets a fresh sandbox, and nothing is kept from one to the next. A function has no files, no
-network and only the environment variables in its own `env`. What it prints is logged under its name,
-up to 64 KiB a call.
+Each call gets a fresh sandbox, and nothing is kept from one to the next. A function has no files
+and only the environment variables in its own `env`. What it prints is logged under its name, up to
+64 KiB a call.
+
+It can send HTTP requests only to the addresses in its `allow_http`, such as
+`https://api.example.com`. The scheme, host and port must all match, and there are no patterns. A
+redirect is given to the function and not followed. One call has at most 10 requests open at once;
+more wait. HTTPS works with public certificate authorities only, not with a private one.
 
 Compiled functions are kept in `storage.path` and run without being checked again, so nobody but
 roundhouse may write there. It refuses to start if the permissions let others.
 
 ## Plan
 
-1. WebAssembly functions. Still missing: a concurrency limit for each function, a list of hosts it
-   may call, reloading the config, a clean shutdown, health and metrics endpoints, and an image.
+1. WebAssembly functions. Still missing: reloading the config, a clean shutdown, health and metrics
+   endpoints, and an image.
 2. Functions in containers, stopped when idle.
 3. Packages of source in different languages.
 

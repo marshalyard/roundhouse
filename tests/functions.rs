@@ -5,6 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -318,7 +319,7 @@ fn busy_functions_do_not_hold_up_others() {
     let limit = Duration::from_secs(6);
     let roundhouse = Roundhouse::with(
         &format!(", max_concurrency: {}", busy + 1),
-        &format!(", timeout: {}s", limit.as_secs()),
+        &format!(", concurrency: {}, timeout: {}s", busy + 1, limit.as_secs()),
     );
     let start = Instant::now();
     let looping: Vec<_> = (0..busy)
@@ -343,6 +344,112 @@ fn calls_over_the_limit_are_asked_to_come_back() {
     assert!(reply.head.contains("retry-after: 1"), "{}", reply.head);
     assert_eq!(read(waiting).status, 504);
     assert_eq!(roundhouse.get("/functions/f").status, 200);
+}
+
+#[test]
+fn one_function_cannot_take_every_place() {
+    let mut yaml = config(
+        shared_storage(),
+        "",
+        ", concurrency: 1, timeout: 2s",
+        function(),
+    );
+    let path = function().display();
+    yaml.push_str(&format!("  g: {{ runtime: wasm, component: '{path}' }}\n"));
+    let roundhouse = Roundhouse::run(&yaml);
+    let waiting = roundhouse.open(&get("/functions/f/sleep"));
+    std::thread::sleep(Duration::from_millis(500));
+    let reply = roundhouse.get("/functions/f");
+    assert_eq!(reply.status, 429);
+    assert!(reply.head.contains("retry-after: 1"), "{}", reply.head);
+    assert_eq!(roundhouse.get("/functions/g").status, 200);
+    assert_eq!(read(waiting).status, 504);
+    assert_eq!(roundhouse.get("/functions/f").status, 200);
+}
+
+/// An API that gives everyone `response`, and shows what it received and the most connections that
+/// it had at once.
+struct Api {
+    address: String,
+    received: Arc<Mutex<Vec<String>>>,
+    most: Arc<AtomicUsize>,
+}
+
+fn api(response: &'static str) -> Api {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let api = Api {
+        address,
+        received: received.clone(),
+        most: most.clone(),
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (received, now, most) = (received.clone(), now.clone(), most.clone());
+            std::thread::spawn(move || {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let mut head = String::new();
+                let mut lines = BufReader::new(stream.try_clone().unwrap());
+                while !head.ends_with("\r\n\r\n") && lines.read_line(&mut head).unwrap_or(0) > 0 {}
+                received.lock().unwrap().push(head);
+                std::thread::sleep(Duration::from_millis(100));
+                now.fetch_sub(1, Ordering::SeqCst);
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    api
+}
+
+const DONE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+#[test]
+fn a_function_calls_only_the_addresses_it_is_allowed() {
+    let (allowed, other) = (api(DONE), api(DONE));
+    let settings = format!(", allow_http: ['http://{}']", allowed.address);
+    let roundhouse = Roundhouse::with("", &settings);
+    let fetch = |url: String| roundhouse.get(&format!("/functions/f/fetch?{url}")).body;
+
+    let sent = fetch(format!("http://{}/mail/1", allowed.address));
+    assert_eq!(sent, "sent: 200 OK");
+    let received = allowed.received.lock().unwrap().join("");
+    assert!(received.starts_with("GET /mail/1 HTTP/1.1"), "{received}");
+    let host = format!("host: {}", allowed.address);
+    assert!(received.to_lowercase().contains(&host), "{received}");
+
+    assert_eq!(fetch(format!("http://{}/", other.address)), "refused");
+    assert_eq!(fetch(format!("https://{}/", allowed.address)), "refused");
+    assert!(other.received.lock().unwrap().is_empty(), "it connected");
+    // Whoever runs the function has to know what to allow.
+    let refused = format!("f: refused a request to http://{}", other.address);
+    eventually("the reason", || {
+        let lines = roundhouse.lines.lock().unwrap();
+        lines.iter().any(|line| line.starts_with(&refused))
+    });
+}
+
+#[test]
+fn a_function_is_not_taken_elsewhere_by_a_redirect() {
+    let elsewhere = api("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    let settings = format!(", allow_http: ['http://{}']", elsewhere.address);
+    let reply = Roundhouse::with("", &settings)
+        .get(&format!("/functions/f/fetch?http://{}/", elsewhere.address));
+    assert_eq!(reply.body, "sent: 302 Found");
+}
+
+#[test]
+fn a_call_has_few_requests_open_at_once() {
+    let api = api(DONE);
+    let settings = format!(", allow_http: ['http://{}'], timeout: 20s", api.address);
+    let reply = Roundhouse::with("", &settings)
+        .get(&format!("/functions/f/fetch-many?http://{}/", api.address));
+    // The others wait for their turn.
+    assert_eq!((reply.status, reply.body.as_str()), (200, "30"));
+    let most = api.most.load(Ordering::SeqCst);
+    assert!((2..=10).contains(&most), "{most} at once");
 }
 
 #[test]

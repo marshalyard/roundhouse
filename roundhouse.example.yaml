@@ -11,8 +11,10 @@ storage:
 defaults:                       # for each function that does not set its own
   timeout: 3s                   # one call
   memory: 64MiB                 # one call
+  concurrency: 4                # calls at once; more get 429
 functions:
   order-total:
     runtime: wasm
     component: ./examples/order-total/target/wasm32-wasip2/release/order-total.wasm
     # env: { CURRENCY: EUR }    # all that the function sees of the environment
+    # allow_http: ["https://api.example.com"]  # default none; where it may send requests

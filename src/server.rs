@@ -47,17 +47,31 @@ pub struct Server {
     state: Arc<State>,
 }
 
+/// A function that is served, whatever runs it.
+pub struct Hosted {
+    function: Box<dyn Function>,
+    /// One for each of its calls that may still start.
+    free: Semaphore,
+}
+
+impl Hosted {
+    pub fn new(function: Box<dyn Function>, concurrency: u32) -> Self {
+        let free = Semaphore::new(concurrency as usize);
+        Self { function, free }
+    }
+}
+
 struct State {
     config: config::Server,
-    functions: BTreeMap<String, Box<dyn Function>>,
-    /// One for each call that may still start.
+    functions: BTreeMap<String, Hosted>,
+    /// One for each call that may still start, of all functions together.
     free: Semaphore,
 }
 
 impl Server {
     pub async fn bind(
         config: config::Server,
-        functions: BTreeMap<String, Box<dyn Function>>,
+        functions: BTreeMap<String, Hosted>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen).await?;
         let free = Semaphore::new(config.max_concurrency as usize);
@@ -123,7 +137,7 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
             );
         }
     }
-    let Some(function) = state.functions.get(&name) else {
+    let Some(hosted) = state.functions.get(&name) else {
         return answer(StatusCode::NOT_FOUND, "no such function");
     };
 
@@ -141,7 +155,7 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
         }
     };
 
-    let Ok(_running) = state.free.try_acquire() else {
+    let (Ok(_one), Ok(_all)) = (hosted.free.try_acquire(), state.free.try_acquire()) else {
         let answer = answer(StatusCode::TOO_MANY_REQUESTS, "too many calls are running");
         return with(answer, RETRY_AFTER, "1");
     };
@@ -153,7 +167,7 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
     // Only HTTP/1.0 clients leave it out, and a function always has a host to read.
     let host = head.headers.entry(HOST);
     host.or_insert(HeaderValue::from_static("localhost"));
-    match function.call(Request::from_parts(head, body)).await {
+    match hosted.function.call(Request::from_parts(head, body)).await {
         Ok(response) => response,
         Err(CallError::Crashed(reason)) => {
             // For whoever runs the function. The caller may be anyone.
