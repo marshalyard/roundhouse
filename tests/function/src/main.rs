@@ -43,6 +43,10 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
             wstd::task::sleep(Duration::from_secs(1)).await;
             "waited".to_string()
         }
+        "/wait-long" => {
+            wstd::task::sleep(Duration::from_secs(4)).await;
+            "waited".to_string()
+        }
         "/fail" => {
             let failed = Response::builder().status(StatusCode::BAD_GATEWAY);
             return Ok(failed.body(Body::empty())?);

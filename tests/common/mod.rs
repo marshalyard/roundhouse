@@ -46,7 +46,7 @@ pub struct Roundhouse {
     pub child: Child,
     pub address: String,
     pub lines: Arc<Mutex<Vec<String>>>,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl Drop for Roundhouse {
@@ -114,7 +114,7 @@ impl Roundhouse {
             child,
             address,
             lines,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -125,6 +125,26 @@ impl Roundhouse {
             function_settings,
             function(),
         ))
+    }
+
+    pub fn signal(&self, name: &str) {
+        let id = self.child.id().to_string();
+        let sent = Command::new("kill").args([name, &id]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    pub fn says(&self, text: &str) -> bool {
+        let lines = self.lines.lock().unwrap();
+        lines.iter().any(|line| line.contains(text))
+    }
+
+    /// Asks for `yaml` to be loaded, and waits until that has been `outcome`.
+    #[track_caller]
+    pub fn reload(&self, yaml: &str, outcome: &str) {
+        self.lines.lock().unwrap().clear();
+        std::fs::write(self.dir.path().join("config.yaml"), yaml).unwrap();
+        self.signal("-HUP");
+        eventually(outcome, || self.says(outcome));
     }
 
     pub fn metrics(&self) -> String {
@@ -192,6 +212,7 @@ pub fn eventually(what: &str, check: impl Fn() -> bool) {
 pub struct Api {
     pub address: String,
     pub received: Arc<Mutex<Vec<String>>>,
+    pub bodies: Arc<Mutex<Vec<String>>>,
     pub most: Arc<AtomicUsize>,
 }
 
@@ -211,20 +232,32 @@ pub fn api_that(answer: impl Fn(usize) -> &'static str + Send + Sync + 'static) 
     let api = Api {
         address: listener.local_addr().unwrap().to_string(),
         received: Arc::default(),
+        bodies: Arc::default(),
         most: Arc::default(),
     };
     let (received, most) = (api.received.clone(), api.most.clone());
+    let bodies = api.bodies.clone();
     let (now, answer) = (Arc::new(AtomicUsize::new(0)), Arc::new(answer));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let (received, most) = (received.clone(), most.clone());
             let (now, answer) = (now.clone(), answer.clone());
+            let bodies = bodies.clone();
             std::thread::spawn(move || {
                 most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                 let mut head = String::new();
                 let mut lines = BufReader::new(stream.try_clone().unwrap());
                 while !head.ends_with("\r\n\r\n") && lines.read_line(&mut head).unwrap_or(0) > 0 {}
+                let length = head.to_lowercase();
+                let length = length.split("content-length: ").nth(1);
+                let length = length.and_then(|rest| rest.lines().next()?.parse().ok());
+                let mut body = vec![0; length.unwrap_or(0)];
+                let _ = lines.read_exact(&mut body);
+                bodies
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into());
                 let number = {
                     let mut received = received.lock().unwrap();
                     received.push(head);

@@ -5,7 +5,8 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,11 +25,13 @@ use tokio::sync::{watch, Semaphore};
 use crate::config;
 use crate::metrics::{Ended, Metrics};
 use crate::runtime::{CallError, Function};
+use crate::trace::{self, Active, Context, Tracer};
 
 /// Functions are called at this followed by their name.
 const PATH: &str = "/functions/";
 /// Holds the token. Not `Authorization`, which is the client's and reaches the function.
 const TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
+const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: u32 = 512;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,40 +57,112 @@ pub struct Server {
 /// A function that is served, whatever runs it.
 pub struct Hosted {
     function: Box<dyn Function>,
-    /// One for each of its calls that may still start.
-    free: Semaphore,
+    concurrency: u32,
+    /// How long it took to prepare.
+    took: Duration,
+    running: Arc<Running>,
 }
 
 impl Hosted {
-    pub fn new(function: Box<dyn Function>, concurrency: u32) -> Self {
-        let free = Semaphore::new(concurrency as usize);
-        Self { function, free }
+    pub fn new(function: Box<dyn Function>, concurrency: u32, took: Duration) -> Self {
+        Self {
+            function,
+            concurrency,
+            took,
+            running: Arc::default(),
+        }
     }
 }
 
-struct State {
-    config: config::Server,
-    functions: BTreeMap<String, Hosted>,
-    metrics: Metrics,
-    /// One for each call that may still start, of all functions together.
-    free: Semaphore,
+/// How many calls run. It outlives a reload, so that calls from before it count against the limits
+/// that come with it.
+#[derive(Default)]
+struct Running(AtomicU32);
+
+/// Held by a call while it runs.
+struct Place<'a>(&'a Running);
+
+impl Running {
+    /// `None` if `limit` calls run already.
+    fn enter(&self, limit: u32) -> Option<Place<'_>> {
+        let next = |running| (running < limit).then_some(running + 1);
+        let entered = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, next);
+        // Not `then_some`, whose unused place would be dropped and counted as left.
+        entered.is_ok().then(|| Place(self))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What a reload replaces, all at once.
+pub struct Loaded {
+    pub config: config::Server,
+    pub functions: BTreeMap<String, Hosted>,
+}
+
+pub struct State {
+    loaded: RwLock<Arc<Loaded>>,
+    /// Calls of all functions together.
+    running: Running,
+    pub metrics: Metrics,
+    pub tracer: Tracer,
+}
+
+impl State {
+    fn new(loaded: Loaded, tracer: Tracer) -> Self {
+        let metrics = Metrics::default();
+        show(&metrics, &loaded);
+        Self {
+            loaded: RwLock::new(Arc::new(loaded)),
+            running: Running::default(),
+            metrics,
+            tracer,
+        }
+    }
+
+    /// What is served now. It stays as it is for as long as the caller holds it.
+    fn loaded(&self) -> Arc<Loaded> {
+        let loaded = self.loaded.read();
+        loaded.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Serves `new` from now on. Calls that run already finish on what they started with.
+    pub fn replace(&self, mut new: Loaded) {
+        let old = self.loaded();
+        for (name, hosted) in &mut new.functions {
+            if let Some(old) = old.functions.get(name) {
+                hosted.running = old.running.clone();
+            }
+        }
+        show(&self.metrics, &new);
+        *self.loaded.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new);
+    }
+}
+
+fn show(metrics: &Metrics, loaded: &Loaded) {
+    let names: Vec<_> = loaded.functions.keys().map(String::as_str).collect();
+    metrics.keep(&names);
+    for (name, hosted) in &loaded.functions {
+        metrics.prepared(name, hosted.took);
+    }
 }
 
 impl Server {
-    pub async fn bind(
-        config: config::Server,
-        functions: BTreeMap<String, Hosted>,
-        metrics: Metrics,
-    ) -> io::Result<Self> {
-        let listener = TcpListener::bind(config.listen).await?;
-        let free = Semaphore::new(config.max_concurrency as usize);
-        let state = Arc::new(State {
-            config,
-            functions,
-            metrics,
-            free,
-        });
+    pub async fn bind(loaded: Loaded, tracer: Tracer) -> io::Result<Self> {
+        let listener = TcpListener::bind(loaded.config.listen).await?;
+        let state = Arc::new(State::new(loaded, tracer));
         Ok(Self { listener, state })
+    }
+
+    /// For changing what is served while it runs.
+    pub fn state(&self) -> Arc<State> {
+        self.state.clone()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -155,31 +230,48 @@ async fn serve(stream: TcpStream, state: Arc<State>, mut stopping: watch::Receiv
 async fn respond(state: &State, request: Request<Incoming>) -> Response<Bytes> {
     let path = request.uri().path();
     if !matches!(path, "/healthz" | "/readyz" | "/metrics") {
-        return handle(state, request).await;
+        let parent = request.headers().get(TRACEPARENT);
+        let parent = parent.and_then(|v| Context::parse(v.to_str().ok()?));
+        let mut span = state.tracer.start_span("call", parent);
+        let (response, problem) = handle(state, request, &mut span).await;
+        if let Some(mut span) = span {
+            let code = response.status().as_u16();
+            span.number("http.response.status_code", code.into());
+            // As a call that answers 404 may well be right, only refusals and 5xx have failed.
+            span.end(problem);
+        }
+        return response;
     }
     if request.method() != Method::GET {
         let answer = answer(StatusCode::METHOD_NOT_ALLOWED, "only GET is served");
         return with(answer, ALLOW, "GET");
     }
     if path == "/metrics" {
-        let answer = Response::new(state.metrics.render().into());
+        let answer = Response::new(state.metrics.render(state.tracer.counts()).into());
         return with(answer, CONTENT_TYPE, "text/plain; version=0.0.4");
     }
     // Ready as soon as it listens: every function is loaded before that.
     answer(StatusCode::OK, "ok")
 }
 
-async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
+/// Answers a call, and says what went wrong if something did.
+async fn handle(
+    state: &State,
+    request: Request<Incoming>,
+    span: &mut Option<Active>,
+) -> (Response<Bytes>, Option<String>) {
+    // Held until the end, so that a reload changes nothing half way.
+    let loaded = state.loaded();
     // For requests that reach no function. The name is not counted, as anyone can make them up.
     let refuse = |status: StatusCode, text| {
         state.metrics.refused(status.as_u16());
-        answer(status, text)
+        (answer(status, text), failed_with(status))
     };
     let (mut head, body) = request.into_parts();
     let Some((name, uri)) = target(&head.uri) else {
         return refuse(StatusCode::NOT_FOUND, "call /functions/<name>");
     };
-    if let Some(token) = &state.config.token {
+    if let Some(token) = &loaded.config.token {
         if !carries(&head.headers, token) {
             return refuse(
                 StatusCode::UNAUTHORIZED,
@@ -187,28 +279,52 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
             );
         }
     }
-    let Some(hosted) = state.functions.get(&name) else {
+    let Some(hosted) = loaded.functions.get(&name) else {
         return refuse(StatusCode::NOT_FOUND, "no such function");
     };
 
-    let body = Limited::new(body, state.config.max_request_size).collect();
+    if let Some(span) = span {
+        span.rename(format!("call {name}"));
+        span.text("roundhouse.function", name.as_str());
+        for (key, header) in [
+            ("cloudevents.event.id", "ce-id"),
+            ("cloudevents.event.type", "ce-type"),
+        ] {
+            if let Some(value) = head.headers.get(header).and_then(|v| v.to_str().ok()) {
+                span.text(key, value);
+            }
+        }
+        // A `tracestate` means nothing without the parent that it came with.
+        if !span.has_parent() {
+            head.headers.remove("tracestate");
+        }
+        if let Ok(value) = HeaderValue::from_str(&span.context().header()) {
+            head.headers.insert(TRACEPARENT, value);
+        }
+    }
+
+    let body = Limited::new(body, loaded.config.max_request_size).collect();
     let body = match tokio::time::timeout(BODY_TIMEOUT, body).await {
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(problem)) if problem.is::<LengthLimitError>() => {
-            let answer = refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
-            return with(answer, CONNECTION, "close");
+            let (answer, problem) =
+                refuse(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large");
+            return (with(answer, CONNECTION, "close"), problem);
         }
         Ok(Err(_)) => return refuse(StatusCode::BAD_REQUEST, "the body could not be read"),
         Err(_) => {
-            let answer = refuse(StatusCode::REQUEST_TIMEOUT, "the body took too long");
-            return with(answer, CONNECTION, "close");
+            let (answer, problem) = refuse(StatusCode::REQUEST_TIMEOUT, "the body took too long");
+            return (with(answer, CONNECTION, "close"), problem);
         }
     };
 
-    let (Ok(_one), Ok(_all)) = (hosted.free.try_acquire(), state.free.try_acquire()) else {
+    let one = hosted.running.enter(hosted.concurrency);
+    let all = state.running.enter(loaded.config.max_concurrency);
+    let (Some(_one), Some(_all)) = (one, all) else {
         state.metrics.throttled(&name);
-        let answer = answer(StatusCode::TOO_MANY_REQUESTS, "too many calls are running");
-        return with(answer, RETRY_AFTER, "1");
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        let answer = answer(status, "too many calls are running");
+        return (with(answer, RETRY_AFTER, "1"), failed_with(status));
     };
     head.uri = uri;
     head.headers.remove(TOKEN);
@@ -218,11 +334,16 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
     // Only HTTP/1.0 clients leave it out, and a function always has a host to read.
     let host = head.headers.entry(HOST);
     host.or_insert(HeaderValue::from_static("localhost"));
+    let trace = head.headers.get(TRACEPARENT);
+    let trace = trace.and_then(|v| trace::trace_id(v.to_str().ok()?));
     let mut call = state.metrics.start(&name);
     let request = Request::from_parts(head, body);
-    let (ended, response) = match hosted.function.call(request, call.usage.clone()).await {
-        Ok(response) if response.status().is_server_error() => (Ended::Error, response),
-        Ok(response) => (Ended::Ok, response),
+    let (ended, response, problem) = match hosted.function.call(request, call.usage.clone()).await {
+        Ok(response) if response.status().is_server_error() => {
+            let problem = failed_with(response.status());
+            (Ended::Error, response, problem)
+        }
+        Ok(response) => (Ended::Ok, response, None),
         Err(problem) => {
             let (ended, status, text) = match &problem {
                 CallError::Crashed(_) => (
@@ -242,12 +363,22 @@ async fn handle(state: &State, request: Request<Incoming>) -> Response<Bytes> {
                 ),
             };
             // The reason is for whoever runs the function. The caller may be anyone.
-            eprintln!("{name}: {problem}");
-            (ended, answer(status, text))
+            let trace = trace.map_or_else(String::new, |id| format!(" trace_id={id}"));
+            eprintln!("{name}: {problem}{trace}");
+            (ended, answer(status, text), Some(problem.to_string()))
         }
     };
     call.ended = ended;
-    response
+    if let Some(span) = span {
+        let memory = i64::try_from(call.usage.peak_memory()).unwrap_or(i64::MAX);
+        span.number("roundhouse.peak_memory_bytes", memory);
+    }
+    (response, problem)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn failed_with(status: StatusCode) -> Option<String> {
+    Some(format!("answered {}", status.as_u16()))
 }
 
 /// The function that is called, and the address as it sees it: what follows its name.

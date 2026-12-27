@@ -55,6 +55,8 @@ struct All {
     functions: BTreeMap<String, Counts>,
     /// Requests that reached no function, by status.
     refused: BTreeMap<u16, u64>,
+    /// Applied, and refused.
+    reloads: [u64; 2],
 }
 
 struct Counts {
@@ -79,6 +81,17 @@ impl Metrics {
             prepare_seconds: 0.0,
         });
         counts.prepare_seconds = took.as_secs_f64();
+    }
+
+    /// Stops showing every function that is not one of `names`. Its running calls are not counted.
+    pub fn keep(&self, names: &[&str]) {
+        let mut all = self.all();
+        all.functions
+            .retain(|name, _| names.contains(&name.as_str()));
+    }
+
+    pub fn reloaded(&self, applied: bool) {
+        self.all().reloads[usize::from(!applied)] += 1;
     }
 
     pub fn refused(&self, status: u16) {
@@ -111,7 +124,8 @@ impl Metrics {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn render(&self) -> String {
+    /// `spans` is how many were sent and dropped, when tracing is on.
+    pub fn render(&self, spans: Option<(u64, u64)>) -> String {
         let all = self.all();
         let mut text = String::new();
         // Every function is the default tenant's until there are others (ADR 7).
@@ -174,6 +188,25 @@ impl Metrics {
         for (status, count) in &all.refused {
             let _ = writeln!(text, "{name}{{status=\"{status}\"}} {count}");
         }
+        let mut both = |name: &str, help: &str, results: [(&str, u64); 2]| {
+            head(&mut text, name, "counter", help);
+            for (result, count) in results {
+                let _ = writeln!(text, "{name}{{result=\"{result}\"}} {count}");
+            }
+        };
+        let [applied, refused] = all.reloads;
+        both(
+            "roundhouse_config_reloads_total",
+            "Config reloads, applied or refused.",
+            [("applied", applied), ("refused", refused)],
+        );
+        if let Some((exported, dropped)) = spans {
+            both(
+                "roundhouse_spans_total",
+                "Spans of sampled traces, by whether they reached the collector or were dropped.",
+                [("exported", exported), ("dropped", dropped)],
+            );
+        }
         text
     }
 }
@@ -197,7 +230,8 @@ impl Drop for Call<'_> {
         #[allow(clippy::cast_precision_loss)]
         let memory = self.usage.peak_memory() as f64;
         self.metrics.count(self.function, |counts| {
-            counts.running -= 1;
+            // Another function of this name may have come after this one was removed.
+            counts.running = counts.running.saturating_sub(1);
             for ((ended, _), count) in RESULTS.iter().zip(&mut counts.calls) {
                 *count += u64::from(*ended == self.ended);
             }

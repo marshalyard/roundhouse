@@ -4,7 +4,6 @@ mod common;
 
 use std::io::Read;
 use std::net::TcpStream;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -146,12 +145,6 @@ fn running_and_refused_calls_are_shown() {
     assert!(!metrics.contains("unknown"));
 }
 
-fn signal(roundhouse: &Roundhouse) {
-    let id = roundhouse.child.id().to_string();
-    let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
-    assert!(sent.success());
-}
-
 /// Waits for the process to end, and gives its exit code.
 fn ended(roundhouse: &mut Roundhouse, within: Duration) -> Option<i32> {
     let start = Instant::now();
@@ -171,7 +164,7 @@ fn stopping_lets_calls_finish() {
     let mut idle = TcpStream::connect(&roundhouse.address).unwrap();
     let waiting = roundhouse.open(&get("/functions/f/wait"));
     std::thread::sleep(Duration::from_millis(300));
-    signal(&roundhouse);
+    roundhouse.signal("-TERM");
     eventually("new callers are refused", || {
         TcpStream::connect(&roundhouse.address).is_err()
     });
@@ -186,9 +179,9 @@ fn a_second_signal_stops_at_once() {
     let mut roundhouse = Roundhouse::with("", ", timeout: 60s");
     let _waiting = roundhouse.open(&get("/functions/f/loop"));
     std::thread::sleep(Duration::from_millis(300));
-    signal(&roundhouse);
+    roundhouse.signal("-TERM");
     std::thread::sleep(Duration::from_millis(500));
     assert!(roundhouse.child.try_wait().unwrap().is_none(), "it ended");
-    signal(&roundhouse);
+    roundhouse.signal("-TERM");
     assert_eq!(ended(&mut roundhouse, Duration::from_secs(3)), Some(0));
 }

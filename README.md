@@ -136,9 +136,31 @@ roundhouse may write there. It refuses to start if the permissions let others.
 function used is in the same numbers: calls, run time and memory, failed calls included. They start
 again from zero when roundhouse restarts.
 
+`roundhouse_config_reloads_total` counts reloads by `result`, and `roundhouse_spans_total` counts
+spans that were `exported` or `dropped`.
+
+### Changing the config
+
+Send `SIGHUP` to load the config again, and every component file that it names. Everything is loaded
+before anything changes: if one function cannot run, the reload is refused, the reason is logged and
+the old config stays. Calls that are running finish on what they started with, and still count
+towards the limits.
+
+`server.listen`, `storage.path` and `tracing` need a restart, and a reload that changes them is
+refused. The environment of a running process cannot change, so rotate a secret with
+`${file:/path}`. While old calls finish, both versions of a function are in memory.
+
+### Tracing
+
+With `tracing.endpoint` set, each call is a span in its caller's trace, or starts a new one. The
+function receives a `traceparent` that names this span; passing it on to an API is up to the
+function. A failed call has an error status, and its log line ends with `trace_id=…`. A collector
+that is down or slow costs spans, not calls. An `https` collector needs a certificate from a public
+authority.
+
 ## Plan
 
-1. WebAssembly functions. Still missing: reloading the config, traces, and an image.
+1. WebAssembly functions. Still missing: an image and binaries.
 2. Functions in containers, stopped when idle.
 3. Packages of source in different languages.
 

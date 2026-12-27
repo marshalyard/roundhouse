@@ -13,6 +13,16 @@ pub struct Config {
     /// Where compiled functions are kept.
     pub storage: PathBuf,
     pub functions: BTreeMap<String, Function>,
+    /// Absent unless an endpoint is named.
+    pub tracing: Option<Tracing>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tracing {
+    pub endpoint: Uri,
+    /// The share of new traces that are recorded, from 0 to 1.
+    pub sample: f64,
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +109,16 @@ struct File {
     #[serde(default)]
     defaults: LimitsFile,
     functions: BTreeMap<String, FunctionFile>,
+    tracing: Option<TracingFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TracingFile {
+    endpoint: Option<String>,
+    sample: Option<f64>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -181,6 +201,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         "/var/lib/roundhouse".into(),
         |text| Ok(PathBuf::from(text)),
     );
+    let tracing = file.tracing.and_then(|raw| check.tracing(raw));
     let builtin = Limits {
         timeout: Duration::from_secs(3),
         memory: 64 << 20,
@@ -204,6 +225,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             server,
             storage,
             functions,
+            tracing,
         })
     } else {
         Err(Errors(check.errors))
@@ -288,6 +310,40 @@ impl Check<'_> {
             max_concurrency,
             token,
         }
+    }
+
+    fn tracing(&mut self, raw: TracingFile) -> Option<Tracing> {
+        let sample = raw.sample.unwrap_or(0.1);
+        if !(0.0..=1.0).contains(&sample) {
+            self.fail("tracing.sample", "must be from 0 to 1");
+        }
+        let mut headers = BTreeMap::new();
+        for (name, value) in raw.headers {
+            let field = format!("tracing.headers.{name}");
+            let Some(value) = self.text(&field, &value) else {
+                continue;
+            };
+            let name_ok = http::HeaderName::try_from(&name).is_ok();
+            if !name_ok || http::HeaderValue::from_str(&value).is_err() {
+                self.fail(&field, "is not a valid header");
+            }
+            headers.insert(name, value);
+        }
+        let Some(raw) = raw.endpoint else {
+            self.fail("tracing.endpoint", "the address of a collector is needed");
+            return None;
+        };
+        let endpoint = self.text("tracing.endpoint", &raw)?.parse().ok();
+        let endpoint = endpoint.filter(|uri| Origin::of(uri).is_some());
+        if endpoint.is_none() {
+            let problem = format!("`{raw}` is not an http or https URL");
+            self.fail("tracing.endpoint", &problem);
+        }
+        Some(Tracing {
+            endpoint: endpoint?,
+            sample,
+            headers,
+        })
     }
 
     fn limits(&mut self, at: &str, raw: LimitsFile, base: Limits) -> Limits {

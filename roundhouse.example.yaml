@@ -8,6 +8,11 @@ server:
   # auth: { token: "${ROUNDHOUSE_TOKEN}" }  # default none; callers send it as Roundhouse-Token
 storage:
   path: ./target/storage        # default /var/lib/roundhouse; keeps compiled functions
+# Off unless set. A span for each call goes to an OpenTelemetry collector, as OTLP over HTTP in JSON.
+# tracing:
+#   endpoint: http://collector:4318/v1/traces
+#   sample: 0.1                 # the share of new traces recorded; a caller's choice is kept
+#   headers: { Authorization: "Bearer ${OTEL_TOKEN}" }
 defaults:                       # for each function that does not set its own
   timeout: 3s                   # one call
   memory: 64MiB                 # one call

@@ -8,10 +8,10 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::oneshot;
 
 use roundhouse::config::Config;
-use roundhouse::metrics::Metrics;
 use roundhouse::runtime::wasm::Wasm;
 use roundhouse::runtime::{Limits, Runtime, Spec};
-use roundhouse::server::{Hosted, Server};
+use roundhouse::server::{Hosted, Loaded, Server, State};
+use roundhouse::trace::Tracer;
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
 
@@ -53,11 +53,7 @@ fn load(path: &str) -> Result<Config, String> {
 }
 
 /// Loads every function, keeping what is compiled only if `keep` is set.
-async fn prepare(
-    config: &Config,
-    keep: bool,
-    metrics: &Metrics,
-) -> Result<BTreeMap<String, Hosted>, String> {
+async fn prepare(config: &Config, keep: bool) -> Result<Loaded, String> {
     let memory = config.functions.values().map(|f| f.memory).max();
     let storage = keep.then(|| config.storage.clone());
     let wasm = Wasm::new(config.server.max_concurrency, memory.unwrap_or(0), storage)?;
@@ -77,11 +73,13 @@ async fn prepare(
         let started = Instant::now();
         let prepared = wasm.prepare(&spec).await;
         let prepared = prepared.map_err(|problem| format!("function `{name}`: {problem}"))?;
-        metrics.prepared(name, started.elapsed());
-        let hosted = Hosted::new(prepared, function.concurrency);
+        let hosted = Hosted::new(prepared, function.concurrency, started.elapsed());
         functions.insert(name.clone(), hosted);
     }
-    Ok(functions)
+    Ok(Loaded {
+        config: config.server.clone(),
+        functions,
+    })
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -90,9 +88,8 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn check(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let metrics = Metrics::default();
-    let functions = runtime()?.block_on(prepare(&config, false, &metrics))?;
-    let count = functions.len();
+    let loaded = runtime()?.block_on(prepare(&config, false))?;
+    let count = loaded.functions.len();
     println!("ok: {count} function{}", if count == 1 { "" } else { "s" });
     Ok(())
 }
@@ -100,20 +97,24 @@ fn check(path: &str) -> Result<(), String> {
 fn run(path: &str) -> Result<(), String> {
     let config = load(path)?;
     let runtime = runtime()?;
-    let result = runtime.block_on(serve(config));
+    let result = runtime.block_on(serve(path, config));
     // Does not wait for what cannot be stopped, such as looking up a host.
     runtime.shutdown_background();
     result
 }
 
-async fn serve(config: Config) -> Result<(), String> {
-    let metrics = Metrics::default();
-    let functions = prepare(&config, true, &metrics).await?;
-    let server = Server::bind(config.server, functions, metrics)
+async fn serve(path: &str, config: Config) -> Result<(), String> {
+    let loaded = prepare(&config, true).await?;
+    let tracer = config
+        .tracing
+        .as_ref()
+        .map_or_else(Tracer::off, Tracer::start);
+    let server = Server::bind(loaded, tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     // Installed before saying we are listening; until then a signal ends the process.
     let install = |kind| signal(kind).map_err(|error| error.to_string());
+    let mut hang_up = install(SignalKind::hangup())?;
     let mut end = End {
         terminate: install(SignalKind::terminate())?,
         interrupt: install(SignalKind::interrupt())?,
@@ -121,18 +122,54 @@ async fn serve(config: Config) -> Result<(), String> {
     let address = server.local_addr().map_err(|error| error.to_string())?;
     eprintln!("listening on {address}");
 
+    let state = server.state();
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
     }));
-    end.asked().await;
+    loop {
+        tokio::select! {
+            Some(()) = hang_up.recv() => {
+                let outcome = reload(path, &config, &state).await;
+                state.metrics.reloaded(outcome.is_ok());
+                match outcome {
+                    Ok(()) => eprintln!("reloaded the config"),
+                    Err(problem) => {
+                        eprintln!("reload refused, keeping the old config:\n{problem}");
+                    }
+                }
+            }
+            () = end.asked() => break,
+        }
+    }
     eprintln!("stopping");
     let _ = stop.send(());
+    let finish = async {
+        let _ = server.await;
+        // After the last spans have ended.
+        tracer.flush().await;
+    };
     tokio::select! {
-        _ = server => {}
+        () = finish => {}
         () = tokio::time::sleep(GRACE) => eprintln!("warning: some calls still run; cutting them off"),
         () = end.asked() => eprintln!("stopping at once"),
     }
+    Ok(())
+}
+
+/// Loads everything again and serves it, or changes nothing. `first` is the config at the start.
+async fn reload(path: &str, first: &Config, state: &State) -> Result<(), String> {
+    let new = load(path)?;
+    for (field, same) in [
+        ("server.listen", new.server.listen == first.server.listen),
+        ("storage.path", new.storage == first.storage),
+        ("tracing", new.tracing == first.tracing),
+    ] {
+        if !same {
+            return Err(format!("{field}: a change needs a restart"));
+        }
+    }
+    state.replace(prepare(&new, true).await?);
     Ok(())
 }
 

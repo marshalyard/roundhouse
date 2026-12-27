@@ -56,6 +56,29 @@ functions:
 }
 
 #[test]
+fn tracing_is_off_until_it_has_an_endpoint() {
+    assert_eq!(ok(MINIMAL).tracing, None);
+    let config = ok(&format!(
+        "{MINIMAL}\ntracing: {{ endpoint: 'http://collector:4318/v1/traces', headers: {{ Authorization: 'Bearer ${{TOKEN}}' }} }}"
+    ));
+    let tracing = config.tracing.unwrap();
+    assert_eq!(tracing.endpoint, "http://collector:4318/v1/traces");
+    assert!((tracing.sample - 0.1).abs() < 1e-9);
+    assert_eq!(tracing.headers["Authorization"], "Bearer secret");
+    for (wrong, field) in [
+        ("{ endpoint: 'collector:4318' }", "tracing.endpoint"),
+        ("{ endpoint: 'http://a/', sample: 2 }", "tracing.sample"),
+        (
+            "{ endpoint: 'http://a/', headers: { 'a b': c } }",
+            "tracing.headers",
+        ),
+        ("{ sample: 1 }", "tracing.endpoint"),
+    ] {
+        refused(&format!("{MINIMAL}\ntracing: {wrong}"), &[field]);
+    }
+}
+
+#[test]
 fn allowed_addresses_match_exactly() {
     let allowed = |given: &str, asked: &str| {
         let config = ok(&format!(
