@@ -4,19 +4,16 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use tokio::signal::unix::{signal, Signal, SignalKind};
+use telegraph::process;
+use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
 
 use roundhouse::config::Config;
 use roundhouse::runtime::wasm::Wasm;
 use roundhouse::runtime::{Limits, Runtime, Spec};
 use roundhouse::server::{Hosted, Loaded, Server, State};
-use roundhouse::trace::Tracer;
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
-
-/// How long stopping may take before calls that still run are cut off.
-const GRACE: Duration = Duration::from_secs(25);
 
 /// How often compiled functions that are no longer used are looked for.
 const TIDY_EVERY: Duration = Duration::from_secs(3600);
@@ -110,20 +107,16 @@ fn run(path: &str) -> Result<(), String> {
 
 async fn serve(path: &str, config: Config) -> Result<(), String> {
     let (loaded, mut wasm) = prepare(&config, true).await?;
-    let tracer = config
-        .tracing
-        .as_ref()
-        .map_or_else(Tracer::off, Tracer::start);
+    let tracer = match &config.tracing {
+        Some(tracing) => Tracer::start("roundhouse", env!("CARGO_PKG_VERSION"), tracing)
+            .map_err(|error| error.to_string())?,
+        None => Tracer::off(),
+    };
     let server = Server::bind(loaded, tracer.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     // Installed before saying we are listening; until then a signal ends the process.
-    let install = |kind| signal(kind).map_err(|error| error.to_string());
-    let mut hang_up = install(SignalKind::hangup())?;
-    let mut end = End {
-        terminate: install(SignalKind::terminate())?,
-        interrupt: install(SignalKind::interrupt())?,
-    };
+    let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
     eprintln!("listening on {address}");
 
@@ -135,7 +128,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     let mut tidy = tokio::time::interval(TIDY_EVERY);
     loop {
         tokio::select! {
-            Some(()) = hang_up.recv() => {
+            () = hang_up.asked() => {
                 let outcome = reload(path, &config, &state).await;
                 state.metrics.reloaded(outcome.is_ok());
                 match outcome {
@@ -159,11 +152,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         // After the last spans have ended.
         tracer.flush().await;
     };
-    tokio::select! {
-        () = finish => {}
-        () = tokio::time::sleep(GRACE) => eprintln!("warning: some calls still run; cutting them off"),
-        () = end.asked() => eprintln!("stopping at once"),
-    }
+    end.finish(finish, "cutting off calls that still run").await;
     Ok(())
 }
 
@@ -182,19 +171,4 @@ async fn reload(path: &str, first: &Config, state: &State) -> Result<Wasm, Strin
     let (loaded, wasm) = prepare(&new, true).await?;
     state.replace(loaded);
     Ok(wasm)
-}
-
-/// The signals that ask the process to stop.
-struct End {
-    terminate: Signal,
-    interrupt: Signal,
-}
-
-impl End {
-    async fn asked(&mut self) {
-        tokio::select! {
-            _ = self.terminate.recv() => {}
-            _ = self.interrupt.recv() => {}
-        }
-    }
 }

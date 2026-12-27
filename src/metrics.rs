@@ -1,9 +1,10 @@
 //! Counts of what has happened, served in the Prometheus text format.
 
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use telegraph::metrics::Text;
 
 use crate::runtime::Usage;
 
@@ -127,7 +128,7 @@ impl Metrics {
     /// `spans` is how many were sent and dropped, when tracing is on.
     pub fn render(&self, spans: Option<(u64, u64)>) -> String {
         let all = self.all();
-        let mut text = String::new();
+        let mut text = Text::default();
         // Every function is the default tenant's until there are others (ADR 7).
         let functions: Vec<_> = all
             .functions
@@ -135,9 +136,9 @@ impl Metrics {
             .map(|(name, counts)| (format!("tenant=\"default\",function=\"{name}\""), counts))
             .collect();
         let mut each = |name: &str, kind: &str, help: &str, line: &dyn Fn(&Counts) -> String| {
-            head(&mut text, name, kind, help);
+            text.head(name, kind, help);
             for (labels, counts) in &functions {
-                let _ = writeln!(text, "{name}{{{labels}}} {}", line(counts));
+                text.sample(name, labels, line(counts));
             }
         };
         each(
@@ -160,38 +161,37 @@ impl Metrics {
         );
 
         let name = "roundhouse_calls_total";
-        head(
-            &mut text,
+        text.head(
             name,
             "counter",
             "Calls that were started, by how they ended.",
         );
         for (labels, counts) in &functions {
             for ((_, result), count) in RESULTS.iter().zip(counts.calls) {
-                let _ = writeln!(text, "{name}{{{labels},result=\"{result}\"}} {count}");
+                text.sample(name, &format!("{labels},result=\"{result}\""), count);
             }
         }
         let name = "roundhouse_call_seconds";
-        head(&mut text, name, "histogram", "How long calls ran.");
+        text.head(name, "histogram", "How long calls ran.");
         for (labels, counts) in &functions {
             counts.seconds.render(&mut text, name, labels);
         }
         let name = "roundhouse_call_peak_memory_bytes";
         let help = "The most memory that each call used.";
-        head(&mut text, name, "histogram", help);
+        text.head(name, "histogram", help);
         for (labels, counts) in &functions {
             counts.memory.render(&mut text, name, labels);
         }
         let name = "roundhouse_refused_requests_total";
         let help = "Requests that reached no function, by the status answered.";
-        head(&mut text, name, "counter", help);
+        text.head(name, "counter", help);
         for (status, count) in &all.refused {
-            let _ = writeln!(text, "{name}{{status=\"{status}\"}} {count}");
+            text.sample(name, &format!("status=\"{status}\""), count);
         }
         let mut both = |name: &str, help: &str, results: [(&str, u64); 2]| {
-            head(&mut text, name, "counter", help);
+            text.head(name, "counter", help);
             for (result, count) in results {
-                let _ = writeln!(text, "{name}{{result=\"{result}\"}} {count}");
+                text.sample(name, &format!("result=\"{result}\""), count);
             }
         };
         let [applied, refused] = all.reloads;
@@ -207,12 +207,8 @@ impl Metrics {
                 [("exported", exported), ("dropped", dropped)],
             );
         }
-        text
+        text.finish()
     }
-}
-
-fn head(text: &mut String, name: &str, kind: &str, help: &str) {
-    let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} {kind}");
 }
 
 /// A running call. It is counted when this is dropped, which happens too if the caller leaves.
@@ -263,15 +259,16 @@ impl Histogram {
         self.sum += value;
     }
 
-    fn render(&self, text: &mut String, name: &str, labels: &str) {
+    fn render(&self, text: &mut Text, name: &str, labels: &str) {
         let bounds = self.bounds.iter().map(ToString::to_string);
+        let bucket = format!("{name}_bucket");
         let mut total = 0;
         // Each includes the ones before it.
         for (bound, count) in bounds.chain(["+Inf".into()]).zip(&self.counts) {
             total += count;
-            let _ = writeln!(text, "{name}_bucket{{{labels},le=\"{bound}\"}} {total}");
+            text.sample(&bucket, &format!("{labels},le=\"{bound}\""), total);
         }
-        let _ = writeln!(text, "{name}_sum{{{labels}}} {}", self.sum);
-        let _ = writeln!(text, "{name}_count{{{labels}}} {total}");
+        text.sample(&format!("{name}_sum"), labels, self.sum);
+        text.sample(&format!("{name}_count"), labels, total);
     }
 }

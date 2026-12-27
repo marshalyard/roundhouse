@@ -66,7 +66,10 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
             let out = Request::get(url).body(Body::empty())?;
             match Client::new().send(out).await {
                 Ok(response) => format!("sent: {}", response.status()),
-                Err(_) => "refused".to_string(),
+                Err(problem) => {
+                    eprintln!("cannot send: {problem:?}");
+                    "refused".to_string()
+                }
             }
         }
         // Passes an event on to an API, as a real function would, and crashes if that fails.

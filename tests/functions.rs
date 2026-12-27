@@ -211,7 +211,7 @@ fn a_function_calls_only_the_addresses_it_is_allowed() {
     let fetch = |url: String| roundhouse.get(&format!("/functions/f/fetch?{url}")).body;
 
     let sent = fetch(format!("http://{}/mail/1", allowed.address));
-    assert_eq!(sent, "sent: 200 OK");
+    assert_eq!(sent, "sent: 200 OK", "{:?}", roundhouse.lines);
     let received = allowed.received.lock().unwrap().join("");
     assert!(received.starts_with("GET /mail/1 HTTP/1.1"), "{received}");
     let host = format!("host: {}", allowed.address);

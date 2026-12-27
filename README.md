@@ -179,8 +179,8 @@ refused. The environment of a running process cannot change, so rotate a secret 
 With `tracing.endpoint` set, each call is a span in its caller's trace, or starts a new one. The
 function receives a `traceparent` that names this span; passing it on to an API is up to the
 function. A failed call has an error status, and its log line ends with `trace_id=…`. A collector
-that is down or slow costs spans, not calls. An `https` collector needs a certificate from a public
-authority.
+that is down or slow costs spans, not calls. An `https` collector needs a certificate that the system
+trusts, so a private authority works once it is added there, or named in `SSL_CERT_FILE`.
 
 ## Plan
 

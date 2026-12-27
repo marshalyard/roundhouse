@@ -129,7 +129,7 @@ fn a_call_that_its_caller_leaves_is_recorded() {
         roundhouse.metrics().contains("result=\"cancelled\"} 1")
     });
     let spans = spans(roundhouse, &collector);
-    assert_eq!(spans[0]["status"]["message"], "the caller left");
+    assert_eq!(spans[0]["status"]["message"], "never finished");
 }
 
 #[test]

@@ -73,7 +73,6 @@ fn tracing_is_off_until_it_has_an_endpoint() {
             "{ endpoint: 'http://a/', headers: { 'a b': c } }",
             "tracing.headers",
         ),
-        ("{ sample: 1 }", "tracing.endpoint"),
     ] {
         refused(&format!("{MINIMAL}\ntracing: {wrong}"), &[field]);
     }

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use http::Uri;
 use serde::Deserialize;
+use telegraph::config::{address, duration, parse, size, Check, TracingFile};
+pub use telegraph::config::{Errors, Tracing};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -22,14 +24,6 @@ pub struct Storage {
     pub path: PathBuf,
     /// How long a compiled function is kept after it was last used.
     pub compiled_ttl: Duration,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tracing {
-    pub endpoint: Uri,
-    /// The share of new traces that are recorded, from 0 to 1.
-    pub sample: f64,
-    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,18 +86,6 @@ pub enum Source {
     Wasm(PathBuf),
 }
 
-/// Everything that is wrong with a config file.
-#[derive(Debug)]
-pub struct Errors(pub Vec<String>);
-
-impl std::fmt::Display for Errors {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0.join("\n"))
-    }
-}
-
-impl std::error::Error for Errors {}
-
 // The file as written, before checking.
 
 #[derive(Deserialize)]
@@ -116,16 +98,8 @@ struct File {
     #[serde(default)]
     defaults: LimitsFile,
     functions: BTreeMap<String, FunctionFile>,
-    tracing: Option<TracingFile>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TracingFile {
-    endpoint: Option<String>,
-    sample: Option<f64>,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    tracing: TracingFile,
 }
 
 #[derive(Default, Deserialize)]
@@ -193,16 +167,10 @@ const MOST_MEMORY: usize = 4 << 30;
 
 /// Reads a config file's `text`. `env` looks up environment variables.
 pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Errors> {
-    // Snippets would quote the file, which may hold secrets.
-    let options = serde_saphyr::options! { with_snippet: false };
-    let file: File = serde_saphyr::from_str_with_options(text, options)
-        .map_err(|error| Errors(vec![error.to_string()]))?;
-    let mut check = Check {
-        env,
-        errors: Vec::new(),
-    };
+    let file: File = parse(text)?;
+    let mut check = Check::new(env);
 
-    let server = check.server(file.server);
+    let server = server(&mut check, file.server);
     let storage = Storage {
         path: check.value(
             "storage.path",
@@ -217,13 +185,13 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             duration,
         ),
     };
-    let tracing = file.tracing.and_then(|raw| check.tracing(raw));
+    let tracing = check.tracing(file.tracing);
     let builtin = Limits {
         timeout: Duration::from_secs(3),
         memory: 64 << 20,
         concurrency: 4,
     };
-    let defaults = check.limits("defaults", file.defaults, builtin);
+    let defaults = limits(&mut check, "defaults", file.defaults, builtin);
     if file.functions.is_empty() {
         check.fail("functions", "at least one function is needed");
     }
@@ -231,280 +199,145 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         .functions
         .into_iter()
         .filter_map(|(name, raw)| {
-            let function = check.function(&name, raw, defaults)?;
+            let function = function(&mut check, &name, raw, defaults)?;
             Some((name, function))
         })
         .collect();
 
-    if check.errors.is_empty() {
-        Ok(Config {
-            server,
-            storage,
-            functions,
-            tracing,
-        })
-    } else {
-        Err(Errors(check.errors))
+    check.finish(Config {
+        server,
+        storage,
+        functions,
+        tracing,
+    })
+}
+
+fn server(check: &mut Check, raw: ServerFile) -> Server {
+    let listen = check.value(
+        "server.listen",
+        raw.listen,
+        std::net::SocketAddr::from(([0, 0, 0, 0], 8090)),
+        address,
+    );
+    let token = raw
+        .auth
+        .and_then(|auth| check.token("server.auth.token", &auth.token));
+    let max_concurrency = raw.max_concurrency.unwrap_or(16);
+    if !(1..=1000).contains(&max_concurrency) {
+        check.fail("server.max_concurrency", "must be from 1 to 1000");
+    }
+    Server {
+        listen,
+        max_request_size: check.value(
+            "server.max_request_size",
+            raw.max_request_size,
+            64 << 10,
+            bytes,
+        ),
+        max_response_size: check.value(
+            "server.max_response_size",
+            raw.max_response_size,
+            1 << 20,
+            bytes,
+        ),
+        max_concurrency,
+        token,
     }
 }
 
-struct Check<'a> {
-    env: &'a dyn Fn(&str) -> Option<String>,
-    errors: Vec<String>,
+fn limits(check: &mut Check, at: &str, raw: LimitsFile, base: Limits) -> Limits {
+    let field = format!("{at}.timeout");
+    let timeout = check.value(&field, raw.timeout, base.timeout, duration);
+    if timeout.is_zero() {
+        check.fail(&field, "must be longer than zero");
+    }
+    let field = format!("{at}.memory");
+    let memory = check.value(&field, raw.memory, base.memory, bytes);
+    if memory > MOST_MEMORY {
+        check.fail(&field, "must be at most 4GiB");
+    }
+    let concurrency = raw.concurrency.unwrap_or(base.concurrency);
+    if concurrency == 0 {
+        check.fail(&format!("{at}.concurrency"), "must be at least 1");
+    }
+    Limits {
+        timeout,
+        memory,
+        concurrency,
+    }
 }
 
-impl Check<'_> {
-    fn fail(&mut self, field: &str, problem: &str) {
-        self.errors.push(format!("{field}: {problem}"));
+fn origin(check: &mut Check, field: &str, raw: &str) -> Option<Origin> {
+    let text = check.text(field, raw)?;
+    let uri: Option<Uri> = text.parse().ok();
+    let origin = uri.and_then(|uri| {
+        let origin = Origin::of(&uri)?;
+        // A path or a pattern would look like it limits or widens what is allowed.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-._:[]".contains(c);
+        let whole = uri.path() == "/" && uri.query().is_none();
+        (whole && origin.host.chars().all(plain)).then_some(origin)
+    });
+    if origin.is_none() {
+        let problem = format!("`{raw}` is not an address such as https://api.example.com");
+        check.fail(field, &problem);
     }
+    origin
+}
 
-    /// `value` with every `${...}` replaced. Replacements are not expanded again.
-    fn text(&mut self, field: &str, value: &str) -> Option<String> {
-        match interpolate(value, self.env) {
-            Ok(text) => Some(text),
-            Err(problem) => {
-                self.fail(field, &problem);
-                None
-            }
+fn function(
+    check: &mut Check,
+    name: &str,
+    raw: FunctionFile,
+    defaults: Limits,
+) -> Option<Function> {
+    let at = format!("functions.{name}");
+    // Names are part of an address, and may have to name a host or a container one day.
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
+        let problem = "a name is up to 63 lowercase letters, digits and `-`";
+        check.fail(&at, problem);
+    }
+    let own = LimitsFile {
+        timeout: raw.timeout,
+        memory: raw.memory,
+        concurrency: raw.concurrency,
+    };
+    let limits = limits(check, &at, own, defaults);
+    let field = format!("{at}.allow_http");
+    let allow_http = raw.allow_http.iter();
+    let allow_http = allow_http
+        .filter_map(|raw| origin(check, &field, raw))
+        .collect();
+    let mut env = BTreeMap::new();
+    for (name, value) in raw.env {
+        let field = format!("{at}.env.{name}");
+        if name.is_empty() || name.contains(['=', '\0']) {
+            check.fail(&field, "is not a name for a variable");
+        }
+        if let Some(value) = check.text(&field, &value) {
+            env.insert(name, value);
         }
     }
-
-    /// Reads an optional value with `parse`, giving `default` when it is absent.
-    fn value<T>(
-        &mut self,
-        field: &str,
-        value: Option<String>,
-        default: T,
-        parse: impl Fn(&str) -> Result<T, String>,
-    ) -> T {
-        let Some(raw) = value else { return default };
-        let Some(text) = self.text(field, &raw) else {
-            return default;
-        };
-        parse(&text).unwrap_or_else(|problem| {
-            // What a variable held may be a secret, so the file's own text is shown instead.
-            self.fail(field, &format!("`{raw}` {problem}"));
-            default
-        })
-    }
-
-    fn server(&mut self, raw: ServerFile) -> Server {
-        let listen = self.value(
-            "server.listen",
-            raw.listen,
-            std::net::SocketAddr::from(([0, 0, 0, 0], 8090)),
-            |text| {
-                text.parse()
-                    .map_err(|_| "is not an address and port".into())
-            },
-        );
-        let token = raw.auth.and_then(|auth| {
-            let token = self.text("server.auth.token", &auth.token)?;
-            if token.is_empty() {
-                self.fail("server.auth.token", "must not be empty");
-            }
-            Some(token)
-        });
-        let max_concurrency = raw.max_concurrency.unwrap_or(16);
-        if !(1..=1000).contains(&max_concurrency) {
-            self.fail("server.max_concurrency", "must be from 1 to 1000");
-        }
-        Server {
-            listen,
-            max_request_size: self.value(
-                "server.max_request_size",
-                raw.max_request_size,
-                64 << 10,
-                size,
-            ),
-            max_response_size: self.value(
-                "server.max_response_size",
-                raw.max_response_size,
-                1 << 20,
-                size,
-            ),
-            max_concurrency,
-            token,
-        }
-    }
-
-    fn tracing(&mut self, raw: TracingFile) -> Option<Tracing> {
-        let sample = raw.sample.unwrap_or(0.1);
-        if !(0.0..=1.0).contains(&sample) {
-            self.fail("tracing.sample", "must be from 0 to 1");
-        }
-        let mut headers = BTreeMap::new();
-        for (name, value) in raw.headers {
-            let field = format!("tracing.headers.{name}");
-            let Some(value) = self.text(&field, &value) else {
-                continue;
+    let source = match raw.runtime {
+        RuntimeFile::Wasm => {
+            let field = format!("{at}.component");
+            let Some(path) = raw.component else {
+                check.fail(&field, "the path of a component is needed");
+                return None;
             };
-            let name_ok = http::HeaderName::try_from(&name).is_ok();
-            if !name_ok || http::HeaderValue::from_str(&value).is_err() {
-                self.fail(&field, "is not a valid header");
-            }
-            headers.insert(name, value);
+            Source::Wasm(check.text(&field, &path)?.into())
         }
-        let Some(raw) = raw.endpoint else {
-            self.fail("tracing.endpoint", "the address of a collector is needed");
-            return None;
-        };
-        let endpoint = self.text("tracing.endpoint", &raw)?.parse().ok();
-        let endpoint = endpoint.filter(|uri| Origin::of(uri).is_some());
-        if endpoint.is_none() {
-            let problem = format!("`{raw}` is not an http or https URL");
-            self.fail("tracing.endpoint", &problem);
-        }
-        Some(Tracing {
-            endpoint: endpoint?,
-            sample,
-            headers,
-        })
-    }
-
-    fn limits(&mut self, at: &str, raw: LimitsFile, base: Limits) -> Limits {
-        let field = format!("{at}.timeout");
-        let timeout = self.value(&field, raw.timeout, base.timeout, duration);
-        if timeout.is_zero() {
-            self.fail(&field, "must be longer than zero");
-        }
-        let field = format!("{at}.memory");
-        let memory = self.value(&field, raw.memory, base.memory, size);
-        if memory > MOST_MEMORY {
-            self.fail(&field, "must be at most 4GiB");
-        }
-        let concurrency = raw.concurrency.unwrap_or(base.concurrency);
-        if concurrency == 0 {
-            self.fail(&format!("{at}.concurrency"), "must be at least 1");
-        }
-        Limits {
-            timeout,
-            memory,
-            concurrency,
-        }
-    }
-
-    fn origin(&mut self, field: &str, raw: &str) -> Option<Origin> {
-        let text = self.text(field, raw)?;
-        let uri: Option<Uri> = text.parse().ok();
-        let origin = uri.and_then(|uri| {
-            let origin = Origin::of(&uri)?;
-            // A path or a pattern would look like it limits or widens what is allowed.
-            let plain = |c: char| c.is_ascii_alphanumeric() || "-._:[]".contains(c);
-            let whole = uri.path() == "/" && uri.query().is_none();
-            (whole && origin.host.chars().all(plain)).then_some(origin)
-        });
-        if origin.is_none() {
-            let problem = format!("`{raw}` is not an address such as https://api.example.com");
-            self.fail(field, &problem);
-        }
-        origin
-    }
-
-    fn function(&mut self, name: &str, raw: FunctionFile, defaults: Limits) -> Option<Function> {
-        let at = format!("functions.{name}");
-        // Names are part of an address, and may have to name a host or a container one day.
-        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-        if !(1..=63).contains(&name.len()) || !name.chars().all(valid) {
-            let problem = "a name is up to 63 lowercase letters, digits and `-`";
-            self.fail(&at, problem);
-        }
-        let limits = LimitsFile {
-            timeout: raw.timeout,
-            memory: raw.memory,
-            concurrency: raw.concurrency,
-        };
-        let limits = self.limits(&at, limits, defaults);
-        let field = format!("{at}.allow_http");
-        let allow_http = raw.allow_http.iter();
-        let allow_http = allow_http
-            .filter_map(|raw| self.origin(&field, raw))
-            .collect();
-        let mut env = BTreeMap::new();
-        for (name, value) in raw.env {
-            let field = format!("{at}.env.{name}");
-            if name.is_empty() || name.contains(['=', '\0']) {
-                self.fail(&field, "is not a name for a variable");
-            }
-            if let Some(value) = self.text(&field, &value) {
-                env.insert(name, value);
-            }
-        }
-        let source = match raw.runtime {
-            RuntimeFile::Wasm => {
-                let field = format!("{at}.component");
-                let Some(path) = raw.component else {
-                    self.fail(&field, "the path of a component is needed");
-                    return None;
-                };
-                Source::Wasm(self.text(&field, &path)?.into())
-            }
-        };
-        Some(Function {
-            source,
-            env,
-            timeout: limits.timeout,
-            memory: limits.memory,
-            concurrency: limits.concurrency,
-            allow_http,
-        })
-    }
+    };
+    Some(Function {
+        source,
+        env,
+        timeout: limits.timeout,
+        memory: limits.memory,
+        concurrency: limits.concurrency,
+        allow_http,
+    })
 }
 
-/// Replaces `${NAME}` with a variable and `${file:/path}` with the contents of a file.
-fn interpolate(value: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
-    let mut out = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let (name, after) = rest[start + 2..]
-            .split_once('}')
-            .ok_or("`${` is never closed")?;
-        match name.strip_prefix("file:") {
-            Some(path) => {
-                let contents = std::fs::read_to_string(path)
-                    .map_err(|problem| format!("cannot read `{path}`: {problem}"))?;
-                out.push_str(contents.trim_end_matches(['\r', '\n']));
-            }
-            None => out.push_str(&env(name).ok_or_else(|| format!("`{name}` is not set"))?),
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-/// A number followed by `ms`, `s`, `m`, `h` or `d`.
-fn duration(text: &str) -> Result<Duration, String> {
-    let units = [
-        ("ms", 1),
-        ("s", 1000),
-        ("m", 60_000),
-        ("h", 3_600_000),
-        ("d", 86_400_000),
-    ];
-    with_unit(text, &units)
-        .map(Duration::from_millis)
-        .ok_or_else(|| "is not a duration such as 500ms, 5s or 7d".into())
-}
-
-/// A positive number followed by `B`, `KiB`, `MiB` or `GiB`.
-fn size(text: &str) -> Result<usize, String> {
-    let units = [
-        ("B", 1),
-        ("KiB", 1 << 10),
-        ("MiB", 1 << 20),
-        ("GiB", 1 << 30),
-    ];
-    with_unit(text, &units)
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .filter(|bytes| *bytes > 0)
-        .ok_or_else(|| "is not a size such as 64KiB or 2GiB".into())
-}
-
-fn with_unit(text: &str, units: &[(&str, u64)]) -> Option<u64> {
-    let digits = text.find(|c: char| !c.is_ascii_digit())?;
-    let (number, unit) = text.split_at(digits);
-    let (_, scale) = units.iter().find(|(name, _)| *name == unit)?;
-    number.parse::<u64>().ok()?.checked_mul(*scale)
+fn bytes(text: &str) -> Result<usize, String> {
+    usize::try_from(size(text)?).map_err(|_| "is too large".into())
 }
