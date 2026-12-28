@@ -8,7 +8,6 @@ mod outgoing;
 mod output;
 
 use std::convert::Infallible;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +24,8 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::{CallError, Function, Limits, Runtime, Spec, Task, Usage};
-use crate::config::{Origin, Source, Storage};
+use crate::config::{Code, Origin, Source, Storage};
+use crate::registry::Fetcher;
 use compiled::Compiled;
 use outgoing::Outgoing;
 use output::Output;
@@ -41,12 +41,18 @@ const HANDLES: usize = 1000;
 pub struct Wasm {
     engine: Engine,
     compiled: Option<Compiled>,
+    fetcher: Fetcher,
 }
 
 impl Wasm {
     /// Has room for `calls` at once, using up to `memory` bytes each. Compiled functions are kept
     /// under `storage`, if there is one.
-    pub fn new(calls: u32, memory: usize, storage: Option<&Storage>) -> Result<Self, String> {
+    pub fn new(
+        calls: u32,
+        memory: usize,
+        storage: Option<&Storage>,
+        fetcher: Fetcher,
+    ) -> Result<Self, String> {
         let mut pool = PoolingAllocationConfig::default();
         // A component is made of several modules, each with its own instance and tables.
         pool.total_component_instances(calls)
@@ -74,14 +80,14 @@ impl Wasm {
         Ok(Self {
             engine,
             compiled: storage.map(Compiled::open).transpose()?,
+            fetcher,
         })
     }
 
-    fn load(&self, path: &PathBuf) -> Result<ProxyPre<State>, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    fn load(&self, bytes: &[u8]) -> Result<ProxyPre<State>, String> {
         let component = match &self.compiled {
-            Some(compiled) => compiled.component(&self.engine, &bytes)?,
-            None => compile(&self.engine, &bytes)?,
+            Some(compiled) => compiled.component(&self.engine, bytes)?,
+            None => compile(&self.engine, bytes)?,
         };
         let mut linker = Linker::new(&self.engine);
         let pre = wasmtime_wasi::p2::add_to_linker_async(&mut linker)
@@ -103,13 +109,21 @@ impl Runtime for Wasm {
         if let Some(compiled) = &self.compiled {
             compiled.tidy();
         }
+        self.fetcher.tidy();
     }
 
     fn prepare<'a>(&'a self, spec: &'a Spec) -> Task<'a, Result<Box<dyn Function>, String>> {
         Box::pin(async move {
-            let Source::Wasm(path) = &spec.source;
+            let Source::Wasm(code) = &spec.source;
+            let bytes = match code {
+                Code::File(path) => {
+                    let bytes = std::fs::read(path);
+                    bytes.map_err(|problem| format!("{}: {problem}", path.display()))?
+                }
+                Code::Registry(reference) => self.fetcher.wasm(&spec.name, reference).await?,
+            };
             // Compiling is slow, and there is nothing else to do meanwhile.
-            let pre = tokio::task::block_in_place(|| self.load(path))?;
+            let pre = tokio::task::block_in_place(|| self.load(&bytes))?;
             let function = WasmFunction {
                 pre,
                 name: spec.name.as_str().into(),

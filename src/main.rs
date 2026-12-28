@@ -2,15 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use telegraph::connection::Times;
-use telegraph::guard::Guard;
+use telegraph::guard::{component, Guard};
+use telegraph::identity::{Identity, Key};
 use telegraph::process;
 use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
 
 use roundhouse::config::Config;
+use roundhouse::kept::make_dir;
+use roundhouse::registry::Fetcher;
 use roundhouse::runtime::wasm::Wasm;
 use roundhouse::runtime::{Limits, Runtime, Spec};
 use roundhouse::server::{Hosted, Loaded, Server, State};
@@ -54,11 +58,18 @@ fn load(path: &str) -> Result<Config, String> {
         .map_err(|problems| format!("{path}:\n{problems}"))
 }
 
-/// Loads every function, keeping what is compiled only if `keep` is set.
-async fn prepare(config: &Config, keep: bool) -> Result<(Loaded, Wasm), String> {
+/// Loads every function, keeping what is fetched and compiled only if `keep` is set. `me` signs for the
+/// functions where a registry wants that.
+async fn prepare(
+    config: &Config,
+    keep: bool,
+    me: Option<Identity>,
+) -> Result<(Loaded, Wasm), String> {
     let memory = config.functions.values().map(|f| f.memory).max();
     let storage = keep.then_some(&config.storage);
-    let wasm = Wasm::new(config.server.max_concurrency, memory.unwrap_or(0), storage)?;
+    let calls = config.server.max_concurrency;
+    let fetcher = Fetcher::new(storage, me)?;
+    let wasm = Wasm::new(calls, memory.unwrap_or(0), storage, fetcher)?;
     let mut functions = BTreeMap::new();
     for (name, function) in &config.functions {
         let spec = Spec {
@@ -92,10 +103,23 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn check(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let (loaded, _) = runtime()?.block_on(prepare(&config, false))?;
+    let (loaded, _) = runtime()?.block_on(prepare(&config, false, known(&config)?))?;
     let count = loaded.functions.len();
     println!("ok: {count} function{}", if count == 1 { "" } else { "s" });
     Ok(())
+}
+
+/// Who this roundhouse is, if it has run before. Nothing is made here.
+fn known(config: &Config) -> Result<Option<Identity>, String> {
+    let path = config.storage.path.join("identity.key");
+    let Some(settings) = config.stationmaster.as_ref().filter(|_| path.exists()) else {
+        return Ok(None);
+    };
+    let key = Key::open(&path).map_err(|problem| format!("{}: {problem}", path.display()))?;
+    Ok(Some(Identity {
+        name: component(settings.name.as_deref().unwrap_or("roundhouse"))?,
+        key: Arc::new(key),
+    }))
 }
 
 fn run(path: &str) -> Result<(), String> {
@@ -108,7 +132,6 @@ fn run(path: &str) -> Result<(), String> {
 }
 
 async fn serve(path: &str, config: Config) -> Result<(), String> {
-    let (loaded, mut wasm) = prepare(&config, true).await?;
     let tracer = match &config.tracing {
         Some(tracing) => Tracer::start("roundhouse", env!("CARGO_PKG_VERSION"), tracing)
             .map_err(|error| error.to_string())?,
@@ -117,6 +140,8 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     let guard = match &config.stationmaster {
         Some(settings) => {
             let storage = &config.storage.path;
+            let failed = |problem| format!("{}: {problem}", storage.display());
+            make_dir(storage).map_err(failed)?;
             let opened = Guard::open("roundhouse", settings, storage, Times::default()).await;
             let (guard, follow) = opened.map_err(|error| error.to_string())?;
             tokio::spawn(follow);
@@ -125,20 +150,24 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         None => None,
     };
     let me = guard.as_ref().map(|guard| guard.identity().clone());
-    let server = Server::bind(loaded, tracer.clone(), guard)
-        .await
-        .map_err(|error| format!("cannot listen: {error}"))?;
-    // Installed before saying we are listening; until then a signal ends the process.
-    let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
-    let address = server.local_addr().map_err(|error| error.to_string())?;
-    eprintln!("listening on {address}");
-
-    if let Some(me) = me {
+    if let Some(me) = &me {
+        // Before anything is fetched, as that may need the key to be registered.
         eprintln!("{} has the public key {}", me.name, me.key.public());
         if config.server.token.is_some() {
             eprintln!("warning: the single token still lets anyone in who has it");
         }
     }
+    // Fetching can take long, so it is given up when asked to stop.
+    let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
+    let (loaded, mut wasm) = tokio::select! {
+        prepared = prepare(&config, true, me.clone()) => prepared?,
+        () = end.asked() => return Ok(()),
+    };
+    let server = Server::bind(loaded, tracer.clone(), guard)
+        .await
+        .map_err(|error| format!("cannot listen: {error}"))?;
+    let address = server.local_addr().map_err(|error| error.to_string())?;
+    eprintln!("listening on {address}");
 
     let state = server.state();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -149,7 +178,10 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     loop {
         tokio::select! {
             () = hang_up.asked() => {
-                let outcome = reload(path, &config, &state).await;
+                let outcome = tokio::select! {
+                    outcome = reload(path, &config, &state, me.clone()) => outcome,
+                    () = end.asked() => break,
+                };
                 state.metrics.reloaded(outcome.is_ok());
                 match outcome {
                     Ok(new) => {
@@ -177,7 +209,12 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
 }
 
 /// Loads everything again and serves it, or changes nothing. `first` is the config at the start.
-async fn reload(path: &str, first: &Config, state: &State) -> Result<Wasm, String> {
+async fn reload(
+    path: &str,
+    first: &Config,
+    state: &State,
+    me: Option<Identity>,
+) -> Result<Wasm, String> {
     let new = load(path)?;
     for (field, same) in [
         ("server.listen", new.server.listen == first.server.listen),
@@ -189,7 +226,7 @@ async fn reload(path: &str, first: &Config, state: &State) -> Result<Wasm, Strin
             return Err(format!("{field}: a change needs a restart"));
         }
     }
-    let (loaded, wasm) = prepare(&new, true).await?;
+    let (loaded, wasm) = prepare(&new, true, me).await?;
     state.replace(loaded);
     Ok(wasm)
 }

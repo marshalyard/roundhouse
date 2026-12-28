@@ -52,9 +52,10 @@ docker run -p 8090:8090 --stop-timeout 30 \
 ```
 
 `my-functions` holds `config.yaml` and the components that it names, as
-`/etc/roundhouse/<name>.wasm`.
+`/etc/roundhouse/<name>.wasm`, unless they are in a [registry](#code-from-a-registry).
 
-- The volume keeps compiled functions, so that later starts are faster. Nothing is lost without it.
+- The volume keeps compiled functions, so that later starts are faster, and code from a registry. If you use
+  [stationmaster](#who-may-call), it also holds roundhouse's key; otherwise nothing is lost without it.
 - It runs as user 65532, which must be able to read the files. It needs no capabilities, and works
   with `--read-only`.
 - Stopping can take 25 seconds, so allow more than Docker's default of 10.
@@ -117,6 +118,40 @@ A caller signs a token with its own key and sends it as `Marshalyard-Token`. The
 
 pointsman signs its deliveries, and they need no policy. See [below](#with-pointsman).
 
+## Code from a registry
+
+`component` is the path of a file, or its place in a registry such as
+[goodshed](https://github.com/marshalyard/goodshed), or any other that follows the
+[OCI standard](https://github.com/opencontainers/distribution-spec). [ORAS](https://oras.land) can put it there:
+
+```sh
+stationmaster token --for goodshed | oras login goodshed.example -u token --password-stdin
+oras push --artifact-type application/wasm goodshed.example/shop/resize:v1 resize.wasm:application/wasm
+```
+
+It prints the digest, which goes into the config:
+
+```yaml
+registries:
+  goodshed.example: { sign_for: goodshed }
+tenants:
+  shop:
+    functions:
+      resize: { runtime: wasm, component: "goodshed.example/shop/resize@sha256:4b1d…" }
+```
+
+- **The digest is required,** as a tag could mean other code tomorrow. What arrives is compared with it.
+- **`sign_for: goodshed`** sends a token in the name of the function, which goodshed lets read the code of its own
+  tenant without a policy. It needs the `stationmaster` section, and roundhouse's key must be
+  [registered](#who-may-call) first: until then roundhouse prints its key, says that the registry answered 401, and
+  exits. Set it only for your own goodshed, as whoever gets a token can use it there for a minute.
+- **Other registries** get no token or password, so they work only if anyone may read there.
+- **`plain_http: true`** is for a registry without TLS. Use it only inside a network that you trust.
+- **The code is kept** in `storage.path`, for each tenant. So functions start while the registry is down, and also
+  after a policy that let them read the code was removed. A function whose code is not there yet stops the start, or
+  has the reload refused, after four attempts over at least 7 seconds.
+- A component can have up to 64 MiB. Redirects are not followed.
+
 ## With pointsman
 
 [pointsman](https://github.com/marshalyard/pointsman) stores an event, answers at once, and delivers
@@ -173,7 +208,8 @@ more wait. HTTPS works with public certificate authorities only, not with a priv
 
 Compiled functions are kept in `storage.path` and run without being checked again, so nobody but
 roundhouse may write there. It refuses to start if the permissions let others. One that has not been
-used for `storage.compiled_ttl`, 7 days unless set, is removed. One that is loaded always stays.
+used for `storage.compiled_ttl`, 7 days unless set, is removed, and so is code from a registry. What is loaded
+always stays.
 
 ## Operating
 
@@ -211,7 +247,7 @@ spans that were `exported` or `dropped`.
 
 ### Changing the config
 
-Send `SIGHUP` to load the config again, and every component file that it names. Everything is loaded
+Send `SIGHUP` to load the config again, and every component that it names. Everything is loaded
 before anything changes: if one function cannot run, the reload is refused, the reason is logged and
 the old config stays. Calls that are running finish on what they started with, and still count
 towards the limits.

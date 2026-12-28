@@ -12,10 +12,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
-/// Builds a function in this repository and gives the path of its component.
+/// Builds a function in this repository and gives the path of its component. That is a copy: on macOS
+/// cargo replaces the file even if nothing changed, while another test program may be reading it.
 pub fn component(at: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let target = root.join("target/functions");
+    std::fs::create_dir_all(&target).unwrap();
+    let lock = std::fs::File::create(target.join("tests.lock")).unwrap();
+    lock.lock().unwrap();
     let status = Command::new(env!("CARGO"))
         .args(["build", "--quiet", "--release", "--locked"])
         .args(["--target", "wasm32-wasip2", "--target-dir"])
@@ -28,7 +32,13 @@ pub fn component(at: &str) -> PathBuf {
         "cannot build {at}; `rustup target add wasm32-wasip2` may help"
     );
     let name = Path::new(at).file_name().unwrap().to_str().unwrap();
-    target.join(format!("wasm32-wasip2/release/{name}.wasm"))
+    let copy = shared_storage().join(format!("{name}.wasm"));
+    std::fs::copy(
+        target.join(format!("wasm32-wasip2/release/{name}.wasm")),
+        &copy,
+    )
+    .unwrap();
+    copy
 }
 
 pub fn function() -> &'static Path {
@@ -100,17 +110,17 @@ impl Roundhouse {
         let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
         // It may have connected to stationmaster before that.
-        let mut before = String::new();
+        let mut before = Vec::new();
         let address = loop {
             let mut line = String::new();
             let read = stderr.read_line(&mut line).unwrap();
             if let Some(address) = line.trim().strip_prefix("listening on ") {
                 break address.to_string();
             }
-            before.push_str(&line);
-            assert!(read > 0, "{before}");
+            before.push(line.trim_end().to_string());
+            assert!(read > 0, "{}", before.join("\n"));
         };
-        let lines = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::new(Mutex::new(before));
         let into = lines.clone();
         std::thread::spawn(move || {
             for line in stderr.lines().map_while(Result::ok) {
@@ -134,6 +144,10 @@ impl Roundhouse {
         ))
     }
 
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.path().join("config.yaml")
+    }
+
     pub fn signal(&self, name: &str) {
         let id = self.child.id().to_string();
         let sent = Command::new("kill").args([name, &id]).status().unwrap();
@@ -149,7 +163,7 @@ impl Roundhouse {
     #[track_caller]
     pub fn reload(&self, yaml: &str, outcome: &str) {
         self.lines.lock().unwrap().clear();
-        std::fs::write(self.dir.path().join("config.yaml"), yaml).unwrap();
+        std::fs::write(self.config_path(), yaml).unwrap();
         self.signal("-HUP");
         eventually(outcome, || self.says(outcome));
     }
@@ -208,9 +222,14 @@ pub fn read(mut stream: TcpStream) -> Reply {
 
 #[track_caller]
 pub fn eventually(what: &str, check: impl Fn() -> bool) {
+    within(Duration::from_secs(10), what, check);
+}
+
+#[track_caller]
+pub fn within(time: Duration, what: &str, check: impl Fn() -> bool) {
     let start = Instant::now();
     while !check() {
-        assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+        assert!(start.elapsed() < time, "never: {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }

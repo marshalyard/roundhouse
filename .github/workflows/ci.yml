@@ -37,6 +37,19 @@ jobs:
           echo "$SHA256  $name.tar.gz" | sha256sum --check
           tar -xzf "$name.tar.gz"
           POINTSMAN=$PWD/$name/pointsman cargo test --test pointsman -- --ignored
+      - name: Test with goodshed and stationmaster
+        run: |
+          fetch() {
+            name=$1-$2-x86_64-linux
+            curl -sSfLO "https://github.com/marshalyard/$1/releases/download/v$2/$name.tar.gz"
+            echo "$3  $name.tar.gz" | sha256sum --check
+            tar -xzf "$name.tar.gz"
+          }
+          fetch goodshed 0.6.0 ba9680157ff50c441e7aa28a84adbb67d74eabe7d699879ac49e53f319272ddd
+          export GOODSHED=$PWD/$name/goodshed
+          fetch stationmaster 0.3.0 622b565ebf6b0e905910e8d4e6b466085eebf132fbad3a5d27485e989de713a2
+          export STATIONMASTER=$PWD/$name/stationmaster
+          cargo test --test goodshed -- --ignored
 
   deny:
     name: cargo deny

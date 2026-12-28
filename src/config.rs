@@ -8,8 +8,10 @@ use http::Uri;
 use serde::Deserialize;
 use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
-use telegraph::guard::Settings;
+use telegraph::guard::{component, Settings};
 use telegraph::tenant::{key, DEFAULT};
+
+use crate::registry::{digits, Reference};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -25,9 +27,9 @@ pub struct Config {
 
 #[derive(Debug, Clone)]
 pub struct Storage {
-    /// Where compiled functions are kept.
+    /// Where compiled functions are kept, and code from a registry.
     pub path: PathBuf,
-    /// How long a compiled function is kept after it was last used.
+    /// How long either is kept after it was last used.
     pub compiled_ttl: Duration,
 }
 
@@ -87,8 +89,15 @@ impl Origin {
 /// What to run, and so which runtime runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// The path of a WebAssembly component.
-    Wasm(PathBuf),
+    /// A WebAssembly component.
+    Wasm(Code),
+}
+
+/// Where the code of a function is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Code {
+    File(PathBuf),
+    Registry(Reference),
 }
 
 // The file as written, before checking.
@@ -106,6 +115,8 @@ struct File {
     functions: BTreeMap<String, FunctionFile>,
     #[serde(default)]
     tenants: BTreeMap<String, TenantFile>,
+    #[serde(default)]
+    registries: BTreeMap<String, RegistryFile>,
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
@@ -115,6 +126,14 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct TenantFile {
     functions: BTreeMap<String, FunctionFile>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryFile {
+    #[serde(default)]
+    plain_http: bool,
+    sign_for: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -207,6 +226,24 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         concurrency: 4,
     };
     let defaults = limits(&mut check, "defaults", file.defaults, builtin);
+    let registries = file.registries;
+    for (name, registry) in &registries {
+        let at = format!("registries.{name}");
+        if !is_host(name) {
+            check.fail(
+                &at,
+                "is not a host such as goodshed.example or localhost:8070",
+            );
+        }
+        let signed = registry.sign_for.as_deref();
+        // Anyone else could use the token to pull the code of the tenant.
+        if signed.is_some_and(|component| component != "goodshed") {
+            check.fail(&format!("{at}.sign_for"), "can only be `goodshed`");
+        } else if signed.is_some() && file.stationmaster.is_none() {
+            let problem = "needs the `stationmaster` section";
+            check.fail(&format!("{at}.sign_for"), problem);
+        }
+    }
     let stationmaster = check.stationmaster(file.stationmaster);
     let mut all = vec![(DEFAULT.to_string(), String::new(), file.functions)];
     for (tenant, file) in file.tenants {
@@ -224,7 +261,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     for (tenant, at, raw) in all {
         for (name, raw) in raw {
             let at = format!("{at}functions.{name}");
-            if let Some(function) = function(&mut check, &at, &name, raw, defaults) {
+            if let Some(function) = function(&mut check, &at, &name, raw, defaults, &registries) {
                 functions.insert(key(&tenant, &name), function);
             }
         }
@@ -317,6 +354,7 @@ fn function(
     name: &str,
     raw: FunctionFile,
     defaults: Limits,
+    registries: &BTreeMap<String, RegistryFile>,
 ) -> Option<Function> {
     check.short_name(at, name);
     let own = LimitsFile {
@@ -344,10 +382,15 @@ fn function(
         RuntimeFile::Wasm => {
             let field = format!("{at}.component");
             let Some(path) = raw.component else {
-                check.fail(&field, "the path of a component is needed");
+                check.fail(
+                    &field,
+                    "the path of a component is needed, or its place in a registry",
+                );
                 return None;
             };
-            Source::Wasm(check.text(&field, &path)?.into())
+            let text = check.text(&field, &path)?;
+            let code = code(&text, registries).map_err(|problem| check.fail(&field, &problem));
+            Source::Wasm(code.ok()?)
         }
     };
     Some(Function {
@@ -358,6 +401,48 @@ fn function(
         concurrency: limits.concurrency,
         allow_http,
     })
+}
+
+/// A path, unless it names a registry of the config or has a digest.
+fn code(text: &str, registries: &BTreeMap<String, RegistryFile>) -> Result<Code, String> {
+    let first = text.split('/').next().unwrap_or_default();
+    let (place, digest) = match text.rsplit_once('@') {
+        Some((place, digest)) if !digest.contains('/') && digest.contains(':') => (place, digest),
+        _ if registries.contains_key(first) => {
+            return Err(format!(
+                "`{text}` needs a digest, such as {first}/shop/resize@sha256:4b1d…; a tag could mean \
+                 other code tomorrow"
+            ));
+        }
+        _ => return Ok(Code::File(text.into())),
+    };
+    let wrong = || format!("`{text}` is not like goodshed.example/shop/resize@sha256:4b1d…");
+    let digest = digits(digest).ok_or_else(|| format!("{}, with 64 digits", wrong()))?;
+    let (registry, repository) = place.split_once('/').ok_or_else(wrong)?;
+    let part = |part: &str| {
+        let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b);
+        let ends = |c: char| c.is_ascii_alphanumeric();
+        part.bytes().all(allowed) && part.starts_with(ends) && part.ends_with(ends)
+    };
+    if !is_host(registry) || !repository.split('/').all(part) {
+        return Err(wrong());
+    }
+    let settings = registries.get(registry);
+    let audience = settings.and_then(|settings| settings.sign_for.as_deref());
+    Ok(Code::Registry(Reference {
+        registry: registry.into(),
+        repository: repository.into(),
+        digest: digest.into(),
+        plain_http: settings.is_some_and(|settings| settings.plain_http),
+        sign_for: audience.map(component).transpose()?,
+    }))
+}
+
+/// A host, maybe with a port, and nothing that would make an address mean something else.
+fn is_host(text: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-.:[]".contains(c);
+    let authority = text.parse::<http::uri::Authority>();
+    text.chars().all(plain) && authority.is_ok_and(|authority| !authority.host().is_empty())
 }
 
 fn bytes(text: &str) -> Result<usize, String> {

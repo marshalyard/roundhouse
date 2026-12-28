@@ -7,14 +7,20 @@ server:
   max_concurrency: 16           # calls at once, all functions together; more get 429
   # auth: { token: "${ROUNDHOUSE_TOKEN}" }  # default none; callers send it as Roundhouse-Token
 storage:
-  path: ./target/storage        # default /var/lib/roundhouse; keeps compiled functions
-  compiled_ttl: 7d              # how long one is kept after it was last used
+  path: ./target/storage        # default /var/lib/roundhouse; keeps compiled functions, and code from a registry
+  compiled_ttl: 7d              # how long either is kept after it was last used
 # Off unless set. Then stationmaster's policies decide who may call which function.
 # stationmaster:
 #   url: http://localhost:8060
 #   public_key: "3f9a..."       # 64 hexadecimal digits; stationmaster prints it when it starts
 #   name: roundhouse-2          # default roundhouse; needed if there are several
 #   max_age: 24h                # default no limit; refuse everyone if the permissions are older
+# Settings of registries that `component` can name. One that is not listed is used with TLS and no token.
+# registries:
+#   goodshed.example:
+#     sign_for: goodshed        # default none; sends it a token of the function. Needs `stationmaster`
+#   localhost:8070:
+#     plain_http: true          # default false; without TLS, inside a network that you trust
 # Off unless set. A span for each call goes to an OpenTelemetry collector, as OTLP over HTTP in JSON.
 # tracing:
 #   endpoint: http://collector:4318/v1/traces
@@ -34,4 +40,4 @@ functions:
 # tenants:
 #   shop:
 #     functions:
-#       resize: { runtime: wasm, component: ./resize.wasm }
+#       resize: { runtime: wasm, component: "goodshed.example/shop/resize@sha256:4b1d..." }

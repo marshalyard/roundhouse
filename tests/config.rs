@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use roundhouse::config::{load, Config, Origin, Source};
+use roundhouse::config::{load, Code, Config, Origin, Source};
 
 fn env(name: &str) -> Option<String> {
     (name == "TOKEN").then(|| "secret".to_string())
@@ -32,7 +32,7 @@ fn everything_but_the_function_has_a_default() {
     assert_eq!(config.storage.path.to_str(), Some("/var/lib/roundhouse"));
     assert_eq!(config.storage.compiled_ttl, Duration::from_secs(604_800));
     let function = &config.functions["a"];
-    assert_eq!(function.source, Source::Wasm("/a.wasm".into()));
+    assert_eq!(function.source, Source::Wasm(Code::File("/a.wasm".into())));
     assert_eq!(function.timeout, Duration::from_secs(3));
     assert_eq!(function.memory, 64 << 20);
     assert_eq!(function.concurrency, 4);
@@ -199,10 +199,13 @@ fn tenants_have_functions_of_their_own() {
 functions: { a: { runtime: wasm, component: /a.wasm } }
 tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm, timeout: 9s } } } }
 ");
-    assert_eq!(config.functions["a"].source, Source::Wasm("/a.wasm".into()));
+    assert_eq!(
+        config.functions["a"].source,
+        Source::Wasm(Code::File("/a.wasm".into()))
+    );
     assert_eq!(
         config.functions["shop/a"].source,
-        Source::Wasm("/b.wasm".into())
+        Source::Wasm(Code::File("/b.wasm".into()))
     );
     assert_eq!(config.functions["shop/a"].timeout, Duration::from_secs(9));
     ok("tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm } } } }");
@@ -229,5 +232,75 @@ tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm, timeout:
     refused(
         &format!("{f}\nstationmaster: {{ url: x, public_key: y }}"),
         &["stationmaster.url", "stationmaster.public_key"],
+    );
+}
+
+#[test]
+fn code_can_be_in_a_registry() {
+    let digest = format!("sha256:{}", "a1".repeat(32));
+    let with = |component: &str, more: &str| {
+        format!("functions: {{ a: {{ runtime: wasm, component: '{component}' }} }}\n{more}")
+    };
+    let get = |text: &str| match &ok(text).functions["a"].source {
+        Source::Wasm(Code::Registry(reference)) => reference.clone(),
+        other => panic!("{other:?}"),
+    };
+    let text = format!("goodshed.example/shop/a-b/c@{digest}");
+    let reference = get(&with(&text, ""));
+    assert_eq!(reference.to_string(), text);
+    assert!(!reference.plain_http && reference.sign_for.is_none());
+
+    let stationmaster = format!(
+        "stationmaster: {{ url: 'http://a', public_key: {} }}\n",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    );
+    let both = "registries: { 'localhost:8070': { sign_for: goodshed, plain_http: true } }\n";
+    let more = format!("{stationmaster}{both}");
+    let reference = get(&with(&format!("localhost:8070/shop/f@{digest}"), &more));
+    assert_eq!(reference.registry, "localhost:8070");
+    assert_eq!(reference.repository, "shop/f");
+    assert!(reference.plain_http);
+    let signed = reference.sign_for.unwrap();
+    assert_eq!(signed.as_str(), "stationmaster::component/goodshed");
+    // Another registry gets no token, and TLS.
+    let reference = get(&with(&format!("localhost:8071/shop/f@{digest}"), &more));
+    assert!(!reference.plain_http && reference.sign_for.is_none());
+
+    for path in ["./a@b/c.wasm", "localhost/a.wasm", "/a@1.wasm"] {
+        let source = &ok(&with(path, "")).functions["a"].source;
+        assert_eq!(*source, Source::Wasm(Code::File(path.into())));
+    }
+    let known = "registries: { 'localhost:8070': {} }";
+    refused(
+        &with("localhost:8070/shop/f:v1", known),
+        &["needs a digest"],
+    );
+    refused(&with("localhost:8070/shop/f", known), &["needs a digest"]);
+    for bad in [
+        format!("goodshed.example@{digest}"),
+        format!("/shop/f@{digest}"),
+        format!("goodshed.example/../f@{digest}"),
+        format!("goodshed.example/f?a=b@{digest}"),
+        format!("goodshed.example/shop//f@{digest}"),
+        format!("user@goodshed.example/f@{digest}"),
+        format!("https://goodshed.example/f@{digest}"),
+        format!("goodshed.example/f:v1@{digest}"),
+        "goodshed.example/f@sha256:a1".into(),
+        format!("goodshed.example/f@sha512:{}", "a1".repeat(32)),
+        format!("goodshed.example/f@sha256:{}", "A1".repeat(32)),
+    ] {
+        refused(&with(&bad, ""), &["functions.a.component", "is not like"]);
+    }
+    let f = with("/a.wasm", "");
+    let registries = |text: &str| format!("{f}registries: {{ {text} }}\n");
+    refused(&registries("'http://a': {}"), &["is not a host"]);
+    refused(&registries("a/b: {}"), &["registries.a/b", "is not a host"]);
+    refused(
+        &registries("a: { sign_for: goodshed }"),
+        &["registries.a.sign_for", "needs the `stationmaster` section"],
+    );
+    refused(
+        &(registries("a: { sign_for: roundhouse }") + &stationmaster),
+        &["can only be `goodshed`"],
     );
 }
