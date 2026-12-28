@@ -88,6 +88,9 @@ The caller gets the function's own response, or:
 | 503 | no permissions were received from stationmaster yet, they are older than `max_age`, or a clock is wrong |
 | 504 | it ran longer than its `timeout` |
 
+These also have the header `Roundhouse-Refused` with the reason in a word, such as `not-found`, `busy` or `crashed`. So a
+caller can tell a `404` of roundhouse from one that the function gives. A function cannot send this header itself.
+
 A call is stopped when its caller disconnects.
 
 ## Who may call

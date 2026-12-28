@@ -30,6 +30,8 @@ use crate::runtime::{CallError, Function};
 const PATH: &str = "/functions/";
 /// Holds the token. Not `Authorization`, which is the client's and reaches the function.
 const TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
+/// On every answer to a call that is not the function's, with the reason.
+const REFUSED: HeaderName = HeaderName::from_static("roundhouse-refused");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 512;
@@ -74,6 +76,10 @@ impl Hosted {
 /// that come with it.
 #[derive(Default)]
 struct Running(AtomicU32);
+
+/// With an answer that the function gave. Without it, an answer is taken for one of ours.
+#[derive(Clone)]
+struct FromFunction;
 
 /// Held by a call while it runs.
 struct Place<'a>(&'a Running);
@@ -187,7 +193,14 @@ async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     let parent = request.headers().get(TRACEPARENT);
     let parent = parent.and_then(|v| Context::parse(v.to_str().ok()?));
     let mut span = state.tracer.start_span("call", Kind::Server, parent);
-    let (response, problem) = handle(state, request, &mut span).await;
+    let (mut response, problem) = handle(state, request, &mut span).await;
+    // So that a caller can tell a 404 of ours from one that the function means for its own caller.
+    if response.extensions().get::<FromFunction>().is_some() {
+        response.headers_mut().remove(REFUSED);
+    } else {
+        let reason = HeaderValue::from_static(reason(response.status()));
+        response.headers_mut().insert(REFUSED, reason);
+    }
     if let Some(mut span) = span {
         let code = response.status().as_u16();
         span.number("http.response.status_code", code.into());
@@ -291,11 +304,16 @@ async fn handle(
     let mut call = state.metrics.start(&name);
     let request = Request::from_parts(head, body);
     let (ended, response, problem) = match hosted.function.call(request, call.usage.clone()).await {
-        Ok(response) if response.status().is_server_error() => {
-            let problem = failed_with(response.status());
-            (Ended::Error, response.map(Full::new), problem)
+        Ok(response) => {
+            let mut response = response.map(Full::new);
+            response.extensions_mut().insert(FromFunction);
+            if response.status().is_server_error() {
+                let problem = failed_with(response.status());
+                (Ended::Error, response, problem)
+            } else {
+                (Ended::Ok, response, None)
+            }
         }
-        Ok(response) => (Ended::Ok, response.map(Full::new), None),
         Err(problem) => {
             let (ended, status, text) = match &problem {
                 CallError::Crashed(_) => (
@@ -372,6 +390,23 @@ fn attribute(headers: &HeaderMap, name: &str) -> Option<String> {
     let text = String::from_utf8(bytes).ok()?;
     // Some would take the quotes away, and some would not.
     (!text.starts_with('"')).then_some(text)
+}
+
+/// Why a call was not answered by its function. Each of our statuses has one reason.
+fn reason(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not-found",
+        StatusCode::REQUEST_TIMEOUT => "request-timeout",
+        StatusCode::PAYLOAD_TOO_LARGE => "request-too-large",
+        StatusCode::TOO_MANY_REQUESTS => "busy",
+        StatusCode::INTERNAL_SERVER_ERROR => "crashed",
+        StatusCode::BAD_GATEWAY => "response-too-large",
+        StatusCode::SERVICE_UNAVAILABLE => "no-permissions",
+        StatusCode::GATEWAY_TIMEOUT => "timed-out",
+        _ => "bad-request",
+    }
 }
 
 #[allow(clippy::unnecessary_wraps)]

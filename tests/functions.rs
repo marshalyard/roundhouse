@@ -64,6 +64,8 @@ fn the_caller_receives_the_functions_response() {
         "{}",
         reply.head
     );
+    // It said that roundhouse answered, which only roundhouse may say.
+    assert_eq!(reply.refused(), None);
 }
 
 #[test]
@@ -71,6 +73,7 @@ fn a_token_is_needed_when_one_is_set_and_is_not_passed_on() {
     let roundhouse = Roundhouse::with(", auth: { token: secret }", "");
     let with = |token: &str| roundhouse.send(&post("/functions/f", token, ""));
     assert_eq!(with("").status, 401);
+    assert_eq!(with("").refused(), Some("unauthorized"));
     assert_eq!(with("roundhouse-token: wrong\r\n").status, 401);
     assert_eq!(with("roundhouse-token: secre\r\n").status, 401);
     // Not told apart from a function that exists.
@@ -83,13 +86,16 @@ fn a_token_is_needed_when_one_is_set_and_is_not_passed_on() {
 #[test]
 fn what_cannot_be_served_is_refused() {
     let roundhouse = Roundhouse::with(", max_request_size: 1KiB", "");
-    assert_eq!(roundhouse.get("/functions/other").status, 404);
-    assert_eq!(roundhouse.get("/functions/").status, 404);
-    assert_eq!(roundhouse.get("/").status, 404);
+    for path in ["/functions/other", "/functions/", "/"] {
+        let reply = roundhouse.get(path);
+        assert_eq!((reply.status, reply.refused()), (404, Some("not-found")));
+    }
     let exact = post("/functions/f", "", &"x".repeat(1024));
     assert_eq!(roundhouse.send(&exact).status, 200);
     let large = post("/functions/f", "", &"x".repeat(1025));
-    assert_eq!(roundhouse.send(&large).status, 413);
+    let reply = roundhouse.send(&large);
+    let expected = (413, Some("request-too-large"));
+    assert_eq!((reply.status, reply.refused()), expected);
     let chunked = format!(
         "POST /functions/f HTTP/1.1\r\nhost: x\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n800\r\n{}\r\n0\r\n\r\n",
         "x".repeat(0x800)
@@ -100,16 +106,17 @@ fn what_cannot_be_served_is_refused() {
 #[test]
 fn a_function_that_misbehaves_is_stopped_and_others_are_served() {
     let roundhouse = Roundhouse::with("", ", timeout: 500ms");
-    for (path, status) in [
-        ("/crash", 500),
-        ("/memory", 500),
-        ("/handles", 500),
-        ("/large", 502),
-        ("/loop", 504),
-        ("/sleep", 504),
+    for (path, status, reason) in [
+        ("/crash", 500, "crashed"),
+        ("/memory", 500, "crashed"),
+        ("/handles", 500, "crashed"),
+        ("/large", 502, "response-too-large"),
+        ("/loop", 504, "timed-out"),
+        ("/sleep", 504, "timed-out"),
     ] {
         let reply = roundhouse.get(&format!("/functions/f{path}"));
         assert_eq!(reply.status, status, "{path}: {}", reply.body);
+        assert_eq!(reply.refused(), Some(reason), "{path}");
         assert_eq!(roundhouse.get("/functions/f").status, 200, "after {path}");
     }
 }
@@ -178,6 +185,7 @@ fn calls_over_the_limit_are_asked_to_come_back() {
     let reply = roundhouse.get("/functions/f");
     assert_eq!(reply.status, 429);
     assert!(reply.head.contains("retry-after: 1"), "{}", reply.head);
+    assert_eq!(reply.refused(), Some("busy"));
     assert_eq!(read(waiting).status, 504);
     assert_eq!(roundhouse.get("/functions/f").status, 200);
 }

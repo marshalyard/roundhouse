@@ -108,7 +108,10 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
             return Ok(Response::builder()
                 .status(StatusCode::IM_A_TEAPOT)
                 .header("x-from", "the function")
-                .body("short and stout".to_string().into())?)
+                // As if roundhouse had answered.
+                .header("roundhouse-refused", "not-found")
+                .header("Roundhouse-Refused", "busy")
+                .body("short and stout".to_string().into())?);
         }
         _ => {
             let headers: BTreeMap<String, String> = request

@@ -73,6 +73,12 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// The reason, if roundhouse says that it answered and not the function.
+    pub fn refused(&self) -> Option<&str> {
+        let mut lines = self.head.lines();
+        lines.find_map(|line| line.strip_prefix("roundhouse-refused: "))
+    }
+
     pub fn json(&self) -> Value {
         serde_json::from_str(&self.body)
             .unwrap_or_else(|_| panic!("{}: {}", self.status, self.body))

@@ -162,7 +162,8 @@ fn pointsman_delivers_without_a_policy() {
         station.call("/tenants/shop/functions/g", &as_shop).status,
         200
     );
-    assert_eq!(station.call("/functions/f", &as_shop).status, 403);
+    let reply = station.call("/functions/f", &as_shop);
+    assert_eq!((reply.status, reply.refused()), (403, Some("forbidden")));
     let as_default = token(&pointsman, "pointsman:default:destination/d");
     assert_eq!(station.call("/functions/f", &as_default).status, 200);
     assert_eq!(
@@ -316,7 +317,11 @@ fn before_it_has_heard_of_anyone_callers_should_try_again() {
     ));
     let roundhouse = Roundhouse::run(&yaml);
     // pointsman takes a 401 or a 403 for final, and would not try again.
-    assert_eq!(roundhouse.get("/functions/f").status, 503);
+    let reply = roundhouse.get("/functions/f");
+    assert_eq!(
+        (reply.status, reply.refused()),
+        (503, Some("no-permissions"))
+    );
     assert_eq!(roundhouse.get("/readyz").status, 200);
     assert!(roundhouse
         .metrics()
