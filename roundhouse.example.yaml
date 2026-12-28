@@ -1,4 +1,4 @@
-# Every setting. Only a function is needed; the other values shown are the defaults, except where
+# Every setting. Only `functions` is needed, and can be `{}`; the other values shown are the defaults, except where
 # noted. `${NAME}` is replaced by an environment variable and `${file:/path}` by a file's contents.
 server:
   listen: 127.0.0.1:8090        # default 0.0.0.0:8090

@@ -111,8 +111,7 @@ struct File {
     storage: StorageFile,
     #[serde(default)]
     defaults: LimitsFile,
-    #[serde(default)]
-    functions: BTreeMap<String, FunctionFile>,
+    functions: Option<BTreeMap<String, FunctionFile>>,
     #[serde(default)]
     tenants: BTreeMap<String, TenantFile>,
     #[serde(default)]
@@ -245,7 +244,12 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
     }
     let stationmaster = check.stationmaster(file.stationmaster);
-    let mut all = vec![(DEFAULT.to_string(), String::new(), file.functions)];
+    if file.functions.is_none() && file.tenants.is_empty() {
+        // None at all is fine, but not by accident: a reload would remove them all.
+        check.fail("functions", "is missing; `functions: {}` means none yet");
+    }
+    let functions = file.functions.unwrap_or_default();
+    let mut all = vec![(DEFAULT.to_string(), String::new(), functions)];
     for (tenant, file) in file.tenants {
         let at = format!("tenants.{tenant}");
         if tenant == DEFAULT {
@@ -253,9 +257,6 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
         check.short_name(&at, &tenant);
         all.push((tenant, format!("{at}."), file.functions));
-    }
-    if all.iter().all(|(_, _, functions)| functions.is_empty()) {
-        check.fail("functions", "at least one function is needed");
     }
     let mut functions = BTreeMap::new();
     for (tenant, at, raw) in all {

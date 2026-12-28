@@ -249,7 +249,8 @@ spans that were `exported` or `dropped`.
 
 Send `SIGHUP` to load the config again, and every component that it names. Everything is loaded
 before anything changes: if one function cannot run, the reload is refused, the reason is logged and
-the old config stays. Calls that are running finish on what they started with, and still count
+the old config stays. `functions: {}` means that there are none yet; leaving it out is an error, so that a
+file emptied by accident removes nothing. Calls that are running finish on what they started with, and still count
 towards the limits.
 
 `server.listen`, `storage.path`, `stationmaster` and `tracing` need a restart, and a reload that changes them is

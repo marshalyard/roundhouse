@@ -145,7 +145,9 @@ fn values_are_read_from_the_environment_and_files() {
 
 #[test]
 fn mistakes_are_refused_and_say_where_they_are() {
-    refused("functions: {}", &["functions", "at least one"]);
+    for text in ["{}", "", "functions:", "functions: # a\n"] {
+        refused(text, &["functions: is missing; `functions: {}` means"]);
+    }
     refused("functons: {}", &["functons"]);
     refused(&format!("{MINIMAL}\nserver: {{ port: 1 }}"), &["port"]);
     refused(
@@ -209,10 +211,9 @@ tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm, timeout:
     );
     assert_eq!(config.functions["shop/a"].timeout, Duration::from_secs(9));
     ok("tenants: { shop: { functions: { a: { runtime: wasm, component: /b.wasm } } } }");
-    refused(
-        "tenants: { shop: { functions: {} } }",
-        &["at least one function"],
-    );
+    for none in ["functions: {}", "tenants: { shop: { functions: {} } }"] {
+        assert!(ok(none).functions.is_empty());
+    }
     let f = "functions: { a: { runtime: wasm, component: /a.wasm } }";
     refused(
         &format!("tenants: {{ default: {{ {f} }} }}"),

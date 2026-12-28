@@ -42,6 +42,26 @@ fn a_reload_changes_functions_and_the_token() {
 }
 
 #[test]
+fn it_can_start_with_no_function_and_get_one_later() {
+    let folder = TempDir::new().unwrap();
+    let start = format!(
+        "server: {{ listen: '127.0.0.1:0' }}\nstorage: {{ path: '{}' }}\n",
+        folder.path().display()
+    );
+    let none = start + "functions: {}\n";
+    let output = finish("check", &none);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok: 0 functions\n");
+    let roundhouse = Roundhouse::run(&none);
+    assert_eq!(roundhouse.get("/readyz").status, 200);
+    assert_eq!(roundhouse.get("/functions/f").status, 404);
+    assert_eq!(roundhouse.get("/metrics").status, 200);
+    roundhouse.reload(&config(folder.path(), "", "", function()), DONE);
+    assert_eq!(roundhouse.get("/functions/f").status, 200);
+    roundhouse.reload(&none, DONE);
+    assert_eq!(roundhouse.get("/functions/f").status, 404);
+}
+
+#[test]
 fn a_bad_config_changes_nothing() {
     let roundhouse = Roundhouse::run(&with("", ", env: { A: one }"));
     let missing = config(shared_storage(), "", "", Path::new("/nowhere.wasm"));
@@ -49,7 +69,7 @@ fn a_bad_config_changes_nothing() {
     let storage = config(Path::new("/other"), "", "", function());
     let tracing = with("", "") + "tracing: { endpoint: 'http://a/' }\n";
     for (yaml, reason) in [
-        ("functions: {}\n", "at least one function"),
+        ("", "functions: is missing"),
         (&missing, "function `f`"),
         (&elsewhere, "server.listen"),
         (&storage, "storage.path"),
