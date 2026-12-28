@@ -19,7 +19,7 @@ use telegraph::tenant::parts;
 use tokio::time::{sleep, timeout};
 
 use crate::config::Storage;
-use crate::kept::{sha256, Kept};
+use crate::kept::{sha256, Kept, Use};
 
 const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
 /// The second was used before the first was agreed on.
@@ -116,18 +116,25 @@ impl Fetcher {
         })
     }
 
-    /// The WebAssembly component of `function`, which is named as in `shop/resize`.
-    pub async fn wasm(&self, function: &str, from: &Reference) -> Result<Vec<u8>, String> {
+    /// The WebAssembly component of `function`, which is named as in `shop/resize`, and what keeps
+    /// its files from being removed.
+    pub async fn wasm(
+        &self,
+        function: &str,
+        from: &Reference,
+    ) -> Result<(Vec<u8>, Vec<Use>), String> {
         let fetched = async {
-            let image = self.file(function, from, "manifests", &from.digest, None);
+            let mut used = Vec::new();
+            let image = self.file(function, from, "manifests", &from.digest, None, &mut used);
             let layer = layer(&image.await?)?;
             let digest = digits(&layer.digest).ok_or("its code has no sha256 digest")?;
-            let code = self.file(function, from, "blobs", digest, Some(layer.size));
-            code.await
+            let size = Some(layer.size);
+            let code = self.file(function, from, "blobs", digest, size, &mut used);
+            Ok((code.await?, used))
         };
         fetched
             .await
-            .map_err(|problem| format!("{from}: {problem}"))
+            .map_err(|problem: String| format!("{from}: {problem}"))
     }
 
     pub fn tidy(&self) {
@@ -144,10 +151,12 @@ impl Fetcher {
         kind: &str,
         digest: &str,
         size: Option<u64>,
+        used: &mut Vec<Use>,
     ) -> Result<Vec<u8>, String> {
         let name = format!("{digest}.{}", parts(function).0);
         if let Some(kept) = &self.kept {
-            let path = kept.path(&name);
+            let (path, by_us) = kept.path(&name);
+            used.push(by_us);
             let there = tokio::task::block_in_place(|| {
                 let bytes = std::fs::read(&path).ok()?;
                 Some((sha256(&bytes) == digest, bytes))

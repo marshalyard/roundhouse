@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 
 use crate::config;
 use crate::metrics::{Ended, Metrics};
-use crate::runtime::{CallError, Function};
+use crate::runtime::{CallError, Function, Spec};
 
 /// Functions are called at this followed by their name. Those of a tenant have it before this.
 const PATH: &str = "/functions/";
@@ -54,7 +54,9 @@ pub struct Server {
 
 /// A function that is served, whatever runs it.
 pub struct Hosted {
-    function: Box<dyn Function>,
+    function: Arc<dyn Function>,
+    /// What it was made from, and which version of that.
+    from: (Spec, String),
     concurrency: u32,
     /// How long it took to prepare.
     took: Duration,
@@ -62,13 +64,35 @@ pub struct Hosted {
 }
 
 impl Hosted {
-    pub fn new(function: Box<dyn Function>, concurrency: u32, took: Duration) -> Self {
+    pub fn new(
+        function: Box<dyn Function>,
+        from: (Spec, String),
+        concurrency: u32,
+        took: Duration,
+    ) -> Self {
         Self {
-            function,
+            function: function.into(),
+            from,
             concurrency,
             took,
             running: Arc::default(),
         }
+    }
+
+    /// Whether nothing had to be loaded again since `old`.
+    pub fn is(&self, old: &Self) -> bool {
+        Arc::ptr_eq(&self.function, &old.function)
+    }
+
+    /// The same function with another limit, if it would be made from the same.
+    pub fn again(&self, from: &(Spec, String), concurrency: u32) -> Option<Self> {
+        (self.from == *from).then(|| Self {
+            function: self.function.clone(),
+            from: self.from.clone(),
+            concurrency,
+            took: self.took,
+            running: self.running.clone(),
+        })
     }
 }
 
@@ -129,6 +153,10 @@ impl State {
             tracer,
             guard,
         }
+    }
+
+    pub fn loaded(&self) -> Arc<Loaded> {
+        self.loaded.get()
     }
 
     /// Serves `new` from now on. Calls that run already finish on what they started with.

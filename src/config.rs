@@ -40,6 +40,8 @@ pub struct Server {
     pub max_response_size: usize,
     /// Calls at once, of all functions together.
     pub max_concurrency: u32,
+    /// The most memory that any function may have for a call, in bytes.
+    pub max_memory: usize,
     pub token: Option<String>,
 }
 
@@ -142,6 +144,7 @@ struct ServerFile {
     max_request_size: Option<String>,
     max_response_size: Option<String>,
     max_concurrency: Option<u32>,
+    max_memory: Option<String>,
     auth: Option<AuthFile>,
 }
 
@@ -197,13 +200,16 @@ enum RuntimeFile {
 
 /// The most memory a WebAssembly function can address.
 const MOST_MEMORY: usize = 4 << 30;
+/// Room for functions that come later, unless the config says how much.
+const ROOM: usize = 256 << 20;
 
 /// Reads a config file's `text`. `env` looks up environment variables.
 pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Errors> {
     let file: File = parse(text)?;
     let mut check = Check::new(env);
 
-    let server = server(&mut check, file.server);
+    let says_most = file.server.max_memory.is_some();
+    let mut server = server(&mut check, file.server);
     let storage = Storage {
         path: check.value(
             "storage.path",
@@ -263,9 +269,18 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         for (name, raw) in raw {
             let at = format!("{at}functions.{name}");
             if let Some(function) = function(&mut check, &at, &name, raw, defaults, &registries) {
+                if says_most && function.memory > server.max_memory {
+                    check.fail(&format!("{at}.memory"), "is more than server.max_memory");
+                }
                 functions.insert(key(&tenant, &name), function);
             }
         }
+    }
+
+    if !says_most {
+        // A larger function is fine then.
+        let largest = functions.values().map(|function| function.memory).max();
+        server.max_memory = server.max_memory.max(largest.unwrap_or(0));
     }
 
     check.finish(Config {
@@ -291,6 +306,10 @@ fn server(check: &mut Check, raw: ServerFile) -> Server {
     if !(1..=1000).contains(&max_concurrency) {
         check.fail("server.max_concurrency", "must be from 1 to 1000");
     }
+    let max_memory = check.value("server.max_memory", raw.max_memory, ROOM, bytes);
+    if max_memory > MOST_MEMORY {
+        check.fail("server.max_memory", "must be at most 4GiB");
+    }
     Server {
         listen,
         max_request_size: check.value(
@@ -306,6 +325,7 @@ fn server(check: &mut Check, raw: ServerFile) -> Server {
             bytes,
         ),
         max_concurrency,
+        max_memory,
         token,
     }
 }

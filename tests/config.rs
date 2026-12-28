@@ -305,3 +305,28 @@ fn code_can_be_in_a_registry() {
         &["can only be `goodshed`"],
     );
 }
+
+#[test]
+fn a_function_can_have_at_most_the_memory_that_there_is_room_for() {
+    let with = |server: &str, memory: &str| {
+        format!(
+            "{server}\nfunctions: {{ a: {{ runtime: wasm, component: /a, memory: {memory} }} }}"
+        )
+    };
+    let most = "server: { max_memory: 32MiB }";
+    assert_eq!(ok(&with(most, "32MiB")).server.max_memory, 32 << 20);
+    let message = "functions.a.memory: is more than server.max_memory";
+    refused(&with(most, "33MiB"), &[message]);
+    // The default of 64 MiB for a function is no exception.
+    refused(
+        &format!("{most}\nfunctions: {{ a: {{ runtime: wasm, component: /a }} }}"),
+        &[message],
+    );
+    refused(
+        "server: { max_memory: 5GiB }\nfunctions: {}",
+        &["at most 4GiB"],
+    );
+    // Unless it is set, there is room for larger ones, as before.
+    assert_eq!(ok(&with("", "1MiB")).server.max_memory, 256 << 20);
+    assert_eq!(ok(&with("", "1GiB")).server.max_memory, 1 << 30);
+}

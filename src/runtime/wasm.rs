@@ -8,6 +8,7 @@ mod outgoing;
 mod output;
 
 use std::convert::Infallible;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::{CallError, Function, Limits, Runtime, Spec, Task, Usage};
 use crate::config::{Code, Origin, Source, Storage};
+use crate::kept::{sha256, Use};
 use crate::registry::Fetcher;
 use compiled::Compiled;
 use outgoing::Outgoing;
@@ -38,6 +40,15 @@ const TABLE_ENTRIES: usize = 100_000;
 /// our memory and not the function's, at up to 128 KiB each.
 const HANDLES: usize = 1000;
 
+/// What the engine reserves when it is made, which cannot change later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Calls at once.
+    pub calls: u32,
+    /// The most bytes that a call of any function may use.
+    pub memory: usize,
+}
+
 pub struct Wasm {
     engine: Engine,
     compiled: Option<Compiled>,
@@ -45,14 +56,10 @@ pub struct Wasm {
 }
 
 impl Wasm {
-    /// Has room for `calls` at once, using up to `memory` bytes each. Compiled functions are kept
-    /// under `storage`, if there is one.
-    pub fn new(
-        calls: u32,
-        memory: usize,
-        storage: Option<&Storage>,
-        fetcher: Fetcher,
-    ) -> Result<Self, String> {
+    /// Compiled functions are kept under `storage`, if there is one.
+    pub fn new(room: Room, storage: Option<&Storage>, fetcher: Fetcher) -> Result<Self, String> {
+        // Every call can run while a function is prepared, which starts it once.
+        let calls = room.calls + 1;
         let mut pool = PoolingAllocationConfig::default();
         // A component is made of several modules, each with its own instance and tables.
         pool.total_component_instances(calls)
@@ -61,7 +68,7 @@ impl Wasm {
             .total_tables(calls * 20)
             .table_elements(TABLE_ENTRIES)
             .total_memories(calls * 2)
-            .max_memory_size(memory);
+            .max_memory_size(room.memory);
         let mut config = Config::new();
         config
             .epoch_interruption(true)
@@ -84,9 +91,13 @@ impl Wasm {
         })
     }
 
-    fn load(&self, bytes: &[u8]) -> Result<ProxyPre<State>, String> {
+    fn load(&self, bytes: &[u8], used: &mut Vec<Use>) -> Result<ProxyPre<State>, String> {
         let component = match &self.compiled {
-            Some(compiled) => compiled.component(&self.engine, bytes)?,
+            Some(compiled) => {
+                let (component, by_us) = compiled.component(&self.engine, bytes)?;
+                used.push(by_us);
+                component
+            }
             None => compile(&self.engine, bytes)?,
         };
         let mut linker = Linker::new(&self.engine);
@@ -104,7 +115,21 @@ fn compile(engine: &Engine, bytes: &[u8]) -> Result<Component, String> {
         .map_err(|error| format!("not a WebAssembly component: {error:#}"))
 }
 
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|problem| format!("{}: {problem}", path.display()))
+}
+
 impl Runtime for Wasm {
+    fn version(&self, source: &Source) -> Result<String, String> {
+        match source {
+            Source::Wasm(Code::File(path)) => {
+                tokio::task::block_in_place(|| read(path).map(|bytes| sha256(&bytes)))
+            }
+            // Its digest is in its name.
+            Source::Wasm(Code::Registry(_)) => Ok(String::new()),
+        }
+    }
+
     fn tidy(&self) {
         if let Some(compiled) = &self.compiled {
             compiled.tidy();
@@ -115,21 +140,19 @@ impl Runtime for Wasm {
     fn prepare<'a>(&'a self, spec: &'a Spec) -> Task<'a, Result<Box<dyn Function>, String>> {
         Box::pin(async move {
             let Source::Wasm(code) = &spec.source;
-            let bytes = match code {
-                Code::File(path) => {
-                    let bytes = std::fs::read(path);
-                    bytes.map_err(|problem| format!("{}: {problem}", path.display()))?
-                }
+            let (bytes, mut used) = match code {
+                Code::File(path) => (read(path)?, Vec::new()),
                 Code::Registry(reference) => self.fetcher.wasm(&spec.name, reference).await?,
             };
             // Compiling is slow, and there is nothing else to do meanwhile.
-            let pre = tokio::task::block_in_place(|| self.load(&bytes))?;
+            let pre = tokio::task::block_in_place(|| self.load(&bytes, &mut used))?;
             let function = WasmFunction {
                 pre,
                 name: spec.name.as_str().into(),
                 env: spec.env.clone().into_iter().collect(),
                 allow_http: spec.allow_http.as_slice().into(),
                 limits: spec.limits,
+                _files: used,
             };
             // Finds out now, rather than at the first call, whether it fits the limits.
             let mut store = function.store(Arc::default());
@@ -150,6 +173,8 @@ struct WasmFunction {
     env: Vec<(String, String)>,
     allow_http: Arc<[Origin]>,
     limits: Limits,
+    /// Kept for as long as it is.
+    _files: Vec<Use>,
 }
 
 impl Function for WasmFunction {

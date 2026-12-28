@@ -12,10 +12,10 @@ use telegraph::process;
 use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
 
-use roundhouse::config::Config;
+use roundhouse::config::{Config, Function};
 use roundhouse::kept::make_dir;
 use roundhouse::registry::Fetcher;
-use roundhouse::runtime::wasm::Wasm;
+use roundhouse::runtime::wasm::{Room, Wasm};
 use roundhouse::runtime::{Limits, Runtime, Spec};
 use roundhouse::server::{Hosted, Loaded, Server, State};
 
@@ -58,43 +58,81 @@ fn load(path: &str) -> Result<Config, String> {
         .map_err(|problems| format!("{path}:\n{problems}"))
 }
 
-/// Loads every function, keeping what is fetched and compiled only if `keep` is set. `me` signs for the
-/// functions where a registry wants that.
+/// What runs functions, and what about it cannot change.
+struct Engine {
+    wasm: Wasm,
+    room: Room,
+    ttl: Duration,
+}
+
+/// Loads the functions of `config`, keeping what is fetched and compiled only if `keep` is set. `me` signs
+/// for them where a registry wants that. With `before`, only those that differ from it are loaded.
 async fn prepare(
     config: &Config,
     keep: bool,
     me: Option<Identity>,
-) -> Result<(Loaded, Wasm), String> {
-    let memory = config.functions.values().map(|f| f.memory).max();
-    let storage = keep.then_some(&config.storage);
-    let calls = config.server.max_concurrency;
-    let fetcher = Fetcher::new(storage, me)?;
-    let wasm = Wasm::new(calls, memory.unwrap_or(0), storage, fetcher)?;
+    before: Option<(&Loaded, &Arc<Engine>)>,
+) -> Result<(Loaded, Arc<Engine>), String> {
+    let room = Room {
+        calls: config.server.max_concurrency,
+        memory: config.server.max_memory,
+    };
+    let ttl = config.storage.compiled_ttl;
+    let before = before.filter(|(_, engine)| engine.room == room && engine.ttl == ttl);
+    let engine = if let Some((_, engine)) = before {
+        engine.clone()
+    } else {
+        let storage = keep.then_some(&config.storage);
+        let wasm = Wasm::new(room, storage, Fetcher::new(storage, me)?)?;
+        Arc::new(Engine { wasm, room, ttl })
+    };
     let mut functions = BTreeMap::new();
     for (name, function) in &config.functions {
-        let spec = Spec {
-            name: name.clone(),
-            source: function.source.clone(),
-            env: function.env.clone(),
-            allow_http: function.allow_http.clone(),
-            limits: Limits {
-                time: function.timeout,
-                memory: function.memory,
-                response: config.server.max_response_size,
-            },
-        };
-        let started = Instant::now();
-        let prepared = wasm.prepare(&spec).await;
-        let prepared = prepared.map_err(|problem| format!("function `{name}`: {problem}"))?;
-        let hosted = Hosted::new(prepared, function.concurrency, started.elapsed());
+        let old = before.and_then(|(loaded, _)| loaded.functions.get(name));
+        let response = config.server.max_response_size;
+        let hosted = host(&engine.wasm, name, function, response, old).await;
+        let hosted = hosted.map_err(|problem| format!("function `{name}`: {problem}"))?;
         functions.insert(name.clone(), hosted);
     }
-    wasm.tidy();
     let loaded = Loaded {
         config: config.server.clone(),
         functions,
     };
-    Ok((loaded, wasm))
+    Ok((loaded, engine))
+}
+
+/// Loads one function, unless `old` is the same.
+async fn host(
+    runtime: &dyn Runtime,
+    name: &str,
+    function: &Function,
+    response: usize,
+    old: Option<&Hosted>,
+) -> Result<Hosted, String> {
+    let spec = Spec {
+        name: name.into(),
+        source: function.source.clone(),
+        env: function.env.clone(),
+        allow_http: function.allow_http.clone(),
+        limits: Limits {
+            time: function.timeout,
+            memory: function.memory,
+            response,
+        },
+    };
+    let started = Instant::now();
+    // Before it is read to be run. If it is replaced in between, the next reload sees that.
+    let from = (spec.clone(), runtime.version(&spec.source)?);
+    if let Some(same) = old.and_then(|old| old.again(&from, function.concurrency)) {
+        return Ok(same);
+    }
+    let prepared = runtime.prepare(&spec).await?;
+    Ok(Hosted::new(
+        prepared,
+        from,
+        function.concurrency,
+        started.elapsed(),
+    ))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -103,7 +141,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn check(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let (loaded, _) = runtime()?.block_on(prepare(&config, false, known(&config)?))?;
+    let (loaded, _) = runtime()?.block_on(prepare(&config, false, known(&config)?, None))?;
     let count = loaded.functions.len();
     println!("ok: {count} function{}", if count == 1 { "" } else { "s" });
     Ok(())
@@ -159,10 +197,11 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     }
     // Fetching can take long, so it is given up when asked to stop.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
-    let (loaded, mut wasm) = tokio::select! {
-        prepared = prepare(&config, true, me.clone()) => prepared?,
+    let (loaded, mut engine) = tokio::select! {
+        prepared = prepare(&config, true, me.clone(), None) => prepared?,
         () = end.asked() => return Ok(()),
     };
+    engine.wasm.tidy();
     let server = Server::bind(loaded, tracer.clone(), guard)
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
@@ -179,21 +218,22 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         tokio::select! {
             () = hang_up.asked() => {
                 let outcome = tokio::select! {
-                    outcome = reload(path, &config, &state, me.clone()) => outcome,
+                    outcome = reload(path, &config, &state, me.clone(), &engine) => outcome,
                     () = end.asked() => break,
                 };
                 state.metrics.reloaded(outcome.is_ok());
                 match outcome {
-                    Ok(new) => {
-                        wasm = new;
-                        eprintln!("reloaded the config");
+                    Ok((new, count)) => {
+                        engine = new;
+                        engine.wasm.tidy();
+                        eprintln!("reloaded the config; {count}");
                     }
                     Err(problem) => {
                         eprintln!("reload refused, keeping the old config:\n{problem}");
                     }
                 }
             }
-            _ = tidy.tick() => wasm.tidy(),
+            _ = tidy.tick() => engine.wasm.tidy(),
             () = end.asked() => break,
         }
     }
@@ -208,13 +248,14 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads everything again and serves it, or changes nothing. `first` is the config at the start.
+/// Loads what is different and serves it, or changes nothing. `first` is the config at the start.
 async fn reload(
     path: &str,
     first: &Config,
     state: &State,
     me: Option<Identity>,
-) -> Result<Wasm, String> {
+    engine: &Arc<Engine>,
+) -> Result<(Arc<Engine>, String), String> {
     let new = load(path)?;
     for (field, same) in [
         ("server.listen", new.server.listen == first.server.listen),
@@ -226,7 +267,13 @@ async fn reload(
             return Err(format!("{field}: a change needs a restart"));
         }
     }
-    let (loaded, wasm) = prepare(&new, true, me).await?;
+    let old = state.loaded();
+    let (loaded, engine) = prepare(&new, true, me, Some((&*old, engine))).await?;
+    let kept =
+        |(name, new): &(&String, &Hosted)| old.functions.get(*name).is_some_and(|f| new.is(f));
+    let kept = loaded.functions.iter().filter(kept).count();
+    let all = loaded.functions.len();
+    let count = format!("loaded {} of {all} functions", all - kept);
     state.replace(loaded);
-    Ok(wasm)
+    Ok((engine, count))
 }

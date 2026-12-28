@@ -1,12 +1,12 @@
 //! Files that are kept while they are used, and for a while after: compiled functions, and code from
 //! a registry.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
@@ -18,9 +18,13 @@ pub struct Kept {
     dir: PathBuf,
     /// How long a file is kept after it was last used.
     ttl: Duration,
-    /// The names of the files in use.
-    used: Mutex<BTreeSet<String>>,
+    /// The files in use, by name.
+    used: Mutex<BTreeMap<String, Weak<()>>>,
 }
+
+/// A file is in use for as long as someone has this.
+#[derive(Clone)]
+pub struct Use(#[allow(dead_code)] Arc<()>);
 
 impl Kept {
     /// Nobody else may write to the directory, as what is in it is run.
@@ -42,12 +46,12 @@ impl Kept {
         })
     }
 
-    /// Where the file called `name` is, or would be. It counts as used from now on.
-    pub fn path(&self, name: &str) -> PathBuf {
-        let used = self.used.lock();
-        used.unwrap_or_else(PoisonError::into_inner)
-            .insert(name.into());
-        self.dir.join(name)
+    /// Where the file called `name` is, or would be. It is not removed while the [`Use`] is there.
+    pub fn path(&self, name: &str) -> (PathBuf, Use) {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = used.get(name).and_then(Weak::upgrade).unwrap_or_default();
+        used.insert(name.into(), Arc::downgrade(&shared));
+        (self.dir.join(name), Use(shared))
     }
 
     /// Puts a file in place whole, or not at all. Without it the next start is slower, or needs the
@@ -75,9 +79,10 @@ impl Kept {
     /// Removes the files that have not been used for a while. A problem costs only space or time.
     pub fn tidy(&self) {
         let now = SystemTime::now();
-        let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.retain(|_, by| by.strong_count() > 0);
         // The time a file was changed says when it was last used, also after a restart.
-        for name in used.iter() {
+        for name in used.keys() {
             let file = OpenOptions::new().write(true).open(self.dir.join(name));
             let _ = file.and_then(|file| file.set_modified(now));
         }
@@ -91,7 +96,7 @@ impl Kept {
             };
             let changed = file.metadata().and_then(|about| about.modified());
             let age = changed.ok().and_then(|then| now.duration_since(then).ok());
-            if !used.contains(name) && age.is_some_and(|age| age > self.ttl) {
+            if !used.contains_key(name) && age.is_some_and(|age| age > self.ttl) {
                 let _ = fs::remove_file(file.path());
             }
         }

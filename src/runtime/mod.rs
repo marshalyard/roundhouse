@@ -22,7 +22,10 @@ pub trait Runtime: Send + Sync {
     /// Loads and checks a function, once, before it is called.
     fn prepare<'a>(&'a self, spec: &'a Spec) -> Task<'a, Result<Box<dyn Function>, String>>;
 
-    /// Removes what it no longer needs. Called after everything is prepared, and now and then.
+    /// Differs once there is something else under the same name, as when a file was replaced.
+    fn version(&self, source: &Source) -> Result<String, String>;
+
+    /// Removes what no function needs any more. Called after changes, and now and then.
     fn tidy(&self) {}
 }
 
@@ -52,7 +55,7 @@ impl Usage {
 }
 
 /// A function to prepare.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spec {
     pub name: String,
     pub source: Source,
@@ -63,7 +66,7 @@ pub struct Spec {
 }
 
 /// What one call may use.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub time: Duration,
     pub memory: usize,

@@ -250,11 +250,16 @@ spans that were `exported` or `dropped`.
 
 ### Changing the config
 
-Send `SIGHUP` to load the config again, and every component that it names. Everything is loaded
-before anything changes: if one function cannot run, the reload is refused, the reason is logged and
-the old config stays. `functions: {}` means that there are none yet; leaving it out is an error, so that a
-file emptied by accident removes nothing. Calls that are running finish on what they started with, and still count
-towards the limits.
+Send `SIGHUP` to load the config again. Only functions that differ are loaded: those with other settings, or
+whose component file has other contents. The others go on as they are, so changing one of many is quick.
+Everything is loaded before anything changes: if one function cannot run, the reload is refused, the reason
+is logged and the old config stays. `functions: {}` means that there are none yet; leaving it out is an error, so
+that a file emptied by accident removes nothing. Calls that are running finish on what they started with, and
+still count towards the limits.
+
+A new `max_concurrency`, `max_memory` or `compiled_ttl` loads every function again, as the engine
+reserves its room when it is made. Without `max_memory` there is room for functions of up to 256 MiB,
+or for the largest one if that is more. So the first function above that also loads all of them again.
 
 `server.listen`, `storage.path`, `stationmaster` and `tracing` need a restart, and a reload that changes them is
 refused. The environment of a running process cannot change, so rotate a secret with
