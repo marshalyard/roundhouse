@@ -53,6 +53,8 @@ pub struct Wasm {
     engine: Engine,
     compiled: Option<Compiled>,
     fetcher: Fetcher,
+    /// Held while a function is compiled and started, for which there is room for one at a time.
+    preparing: tokio::sync::Mutex<()>,
 }
 
 impl Wasm {
@@ -88,6 +90,7 @@ impl Wasm {
             engine,
             compiled: storage.map(Compiled::open).transpose()?,
             fetcher,
+            preparing: tokio::sync::Mutex::default(),
         })
     }
 
@@ -144,6 +147,7 @@ impl Runtime for Wasm {
                 Code::File(path) => (read(path)?, Vec::new()),
                 Code::Registry(reference) => self.fetcher.wasm(&spec.name, reference).await?,
             };
+            let _one = self.preparing.lock().await;
             // Compiling is slow, and there is nothing else to do meanwhile.
             let pre = tokio::task::block_in_place(|| self.load(&bytes, &mut used))?;
             let function = WasmFunction {

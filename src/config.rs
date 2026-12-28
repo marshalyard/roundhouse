@@ -9,7 +9,8 @@ use serde::Deserialize;
 use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
 pub use telegraph::config::{Errors, Tracing};
 use telegraph::guard::{component, Settings};
-use telegraph::tenant::{key, DEFAULT};
+use telegraph::identity::{Name, PublicKey};
+use telegraph::tenant::{check_name, key, DEFAULT};
 
 use crate::registry::{digits, Reference};
 
@@ -23,6 +24,18 @@ pub struct Config {
     pub stationmaster: Option<Settings>,
     /// Absent unless an endpoint is named.
     pub tracing: Option<Tracing>,
+    /// Where the functions come from, if not from this file.
+    pub signalbox: Option<Signalbox>,
+}
+
+/// The server that says which functions there are, and what of this file holds for them too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signalbox {
+    pub url: Uri,
+    /// What it signs with.
+    pub key: PublicKey,
+    defaults: Limits,
+    registries: BTreeMap<String, RegistryFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +134,14 @@ struct File {
     stationmaster: Option<StationmasterFile>,
     #[serde(default)]
     tracing: TracingFile,
+    signalbox: Option<SignalboxFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalboxFile {
+    url: String,
+    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +150,7 @@ struct TenantFile {
     functions: BTreeMap<String, FunctionFile>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryFile {
     #[serde(default)]
@@ -170,7 +191,7 @@ struct LimitsFile {
 }
 
 /// What `defaults` and then a function may set.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Limits {
     timeout: Duration,
     memory: usize,
@@ -250,7 +271,13 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
     }
     let stationmaster = check.stationmaster(file.stationmaster);
-    if file.functions.is_none() && file.tenants.is_empty() {
+    let is_told = file.signalbox.is_some();
+    if is_told {
+        if file.functions.is_some() || !file.tenants.is_empty() {
+            let problem = "come from signalbox; remove `functions` and `tenants` here";
+            check.fail("functions", problem);
+        }
+    } else if file.functions.is_none() && file.tenants.is_empty() {
         // None at all is fine, but not by accident: a reload would remove them all.
         check.fail("functions", "is missing; `functions: {}` means none yet");
     }
@@ -277,6 +304,35 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
     }
 
+    let signalbox = file.signalbox.and_then(|raw| {
+        if stationmaster.is_none() {
+            check.fail("signalbox", "needs the `stationmaster` section");
+        }
+        if defaults.memory > server.max_memory {
+            check.fail("defaults.memory", "is more than server.max_memory");
+        }
+        let url = check.text("signalbox.url", &raw.url).and_then(|text| {
+            let url = text
+                .parse::<Uri>()
+                .ok()
+                .filter(|url| Origin::of(url).is_some());
+            if url.is_none() {
+                let problem = "is not an address such as https://signalbox:8050";
+                check.fail("signalbox.url", problem);
+            }
+            url
+        });
+        let field = "signalbox.public_key";
+        let public = check.text(field, &raw.public_key)?.parse();
+        let public = public.map_err(|problem: String| check.fail(field, &problem));
+        Some(Signalbox {
+            url: url?,
+            key: public.ok()?,
+            defaults,
+            registries,
+        })
+    });
+
     if !says_most {
         // A larger function is fine then.
         let largest = functions.values().map(|function| function.memory).max();
@@ -289,7 +345,75 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         functions,
         stationmaster,
         tracing,
+        signalbox,
     })
+}
+
+impl Signalbox {
+    /// Reads what signalbox says of the function `name`, and gives it with its [`key`]. It is checked as
+    /// one of the file is, and more: signalbox takes it from someone who may change only their tenant.
+    pub fn function(
+        &self,
+        name: &str,
+        spec: &serde_json::Value,
+        max_memory: usize,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(String, Function), String> {
+        let (tenant, own) = named(name)?;
+        let raw: FunctionFile =
+            serde_json::from_value(spec.clone()).map_err(|problem| problem.to_string())?;
+        let mut elsewhere = raw.component.iter().chain(&raw.allow_http);
+        if elsewhere.any(|text| text.contains("${")) {
+            return Err("`${…}` can only be used in env".into());
+        }
+        for (name, value) in &raw.env {
+            own_variables(&tenant, value).map_err(|problem| format!("env.{name}: {problem}"))?;
+        }
+        let mut check = Check::new(env);
+        let registries = &self.registries;
+        let function = function(&mut check, "function", &own, raw, self.defaults, registries);
+        check.finish(()).map_err(|errors| errors.to_string())?;
+        let function = function.ok_or("it cannot be read")?;
+        // A path would be read from this machine.
+        if !matches!(function.source, Source::Wasm(Code::Registry(_))) {
+            return Err("component: only code of a registry, by its digest".into());
+        }
+        if function.memory > max_memory {
+            return Err("memory: is more than server.max_memory of this roundhouse".into());
+        }
+        Ok((key(&tenant, &own), function))
+    }
+}
+
+/// The tenant and the own name in the whole name of a function.
+pub(crate) fn named(name: &str) -> Result<(String, String), String> {
+    let wrong = || format!("`{name}` is not the name of a function");
+    let whole: Name = name.parse().map_err(|_: String| wrong())?;
+    let tenant = whole.tenant();
+    let start = format!("roundhouse:{tenant}:function/");
+    let own = whole.as_str().strip_prefix(&start).ok_or_else(wrong)?;
+    check_name(own).map_err(|_| wrong())?;
+    check_name(tenant).map_err(|_| wrong())?;
+    Ok((tenant.into(), own.into()))
+}
+
+/// That every `${…}` names a variable that was set for this tenant: `TENANT_SHOP__…` for `shop`.
+fn own_variables(tenant: &str, value: &str) -> Result<(), String> {
+    let prefix = format!("TENANT_{}__", tenant.to_ascii_uppercase().replace('-', "_"));
+    for part in value.split("${").skip(1) {
+        let name = part.split_once('}').map(|(name, _)| name);
+        let is_name = |name: &str| {
+            let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+            name.bytes().all(allowed)
+        };
+        let own = name.and_then(|name| name.strip_prefix(&prefix));
+        if !own.is_some_and(|rest| !rest.is_empty() && is_name(rest)) {
+            return Err(format!(
+                "only variables that start with {prefix} can be used"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn server(check: &mut Check, raw: ServerFile) -> Server {

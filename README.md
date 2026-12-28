@@ -155,6 +155,33 @@ tenants:
   has the reload refused, after four attempts over at least 7 seconds.
 - A component can have up to 64 MiB. Redirects are not followed.
 
+## With signalbox
+
+[signalbox](https://github.com/marshalyard/signalbox) can say which functions there are, so that nobody has to write
+them into this file and `yard apply` is enough:
+
+```yaml
+signalbox:
+  url: https://signalbox:8050
+  public_key: "77ab…"           # signalbox prints it when it starts
+registries:                     # where the code is, as below
+  goodshed:8070: { plain_http: true, sign_for: goodshed }
+```
+
+It needs the `stationmaster` section too, and `functions` and `tenants` must then be left out. roundhouse signs in with
+the key that it has for stationmaster. Everything else in the file still holds, and `defaults` are for functions that
+say nothing themselves.
+
+- **A variable is the tenant's own.** `${API_KEY}` of a function in tenant `shop` is read from
+  `TENANT_SHOP__API_KEY` in the environment of roundhouse. No other variable can be named, and no file.
+- **Code comes from a registry,** named by its digest. A path on this machine is refused.
+- **A function may use at most `server.max_memory`,** which is 256 MiB unless set.
+- **Each function is fetched on its own,** so a slow registry holds up only what is in it. Until it is there,
+  `yard` shows `pending`, and what ran before goes on.
+- **It goes on while signalbox is down.** What it was told is kept in `storage.path`, and loaded before anything is
+  answered after a restart.
+- **A change of this file needs a restart,** and `SIGHUP` is refused.
+
 ## With pointsman
 
 [pointsman](https://github.com/marshalyard/pointsman) stores an event, answers at once, and delivers
@@ -261,8 +288,8 @@ A new `max_concurrency`, `max_memory` or `compiled_ttl` loads every function aga
 reserves its room when it is made. Without `max_memory` there is room for functions of up to 256 MiB,
 or for the largest one if that is more. So the first function above that also loads all of them again.
 
-`server.listen`, `storage.path`, `stationmaster` and `tracing` need a restart, and a reload that changes them is
-refused. The environment of a running process cannot change, so rotate a secret with
+`server.listen`, `storage.path`, `stationmaster`, `signalbox` and `tracing` need a restart, and a reload that changes
+them is refused. With `signalbox` every reload is. The environment of a running process cannot change, so rotate a secret with
 `${file:/path}`. While old calls finish, both versions of a function are in memory.
 
 ### Tracing

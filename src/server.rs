@@ -6,7 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::header::{CONNECTION, HOST, RETRY_AFTER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
 use http::request::Parts;
@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 
 use crate::config;
 use crate::metrics::{Ended, Metrics};
-use crate::runtime::{CallError, Function, Spec};
+use crate::runtime::{CallError, Function, Limits, Runtime, Spec};
 
 /// Functions are called at this followed by their name. Those of a tenant have it before this.
 const PATH: &str = "/functions/";
@@ -53,6 +53,7 @@ pub struct Server {
 }
 
 /// A function that is served, whatever runs it.
+#[derive(Clone)]
 pub struct Hosted {
     function: Arc<dyn Function>,
     /// What it was made from, and which version of that.
@@ -64,6 +65,40 @@ pub struct Hosted {
 }
 
 impl Hosted {
+    /// Loads one function, unless `old` is the same.
+    pub async fn load(
+        runtime: &dyn Runtime,
+        name: &str,
+        function: &config::Function,
+        response: usize,
+        old: Option<&Hosted>,
+    ) -> Result<Hosted, String> {
+        let spec = Spec {
+            name: name.into(),
+            source: function.source.clone(),
+            env: function.env.clone(),
+            allow_http: function.allow_http.clone(),
+            limits: Limits {
+                time: function.timeout,
+                memory: function.memory,
+                response,
+            },
+        };
+        let started = Instant::now();
+        // Before it is read to be run. If it is replaced in between, the next reload sees that.
+        let from = (spec.clone(), runtime.version(&spec.source)?);
+        if let Some(same) = old.and_then(|old| old.again(&from, function.concurrency)) {
+            return Ok(same);
+        }
+        let prepared = runtime.prepare(&spec).await?;
+        Ok(Self::new(
+            prepared,
+            from,
+            function.concurrency,
+            started.elapsed(),
+        ))
+    }
+
     pub fn new(
         function: Box<dyn Function>,
         from: (Spec, String),
@@ -169,6 +204,20 @@ impl State {
         }
         show(&self.metrics, &new);
         self.loaded.replace(new);
+    }
+
+    /// Serves one function from now on, or no longer. Only for one caller at a time.
+    pub fn put(&self, name: &str, function: Option<Hosted>) {
+        let old = self.loaded.get();
+        let mut functions = old.functions.clone();
+        match function {
+            Some(function) => functions.insert(name.into(), function),
+            None => functions.remove(name),
+        };
+        self.replace(Loaded {
+            config: old.config.clone(),
+            functions,
+        });
     }
 }
 

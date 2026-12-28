@@ -31,6 +31,10 @@ defaults:                       # for each function that does not set its own
   timeout: 3s                   # one call
   memory: 64MiB                 # one call
   concurrency: 4                # calls at once; more get 429
+# Instead of `functions` and `tenants` below, signalbox can say which there are. Needs `stationmaster`.
+# signalbox:
+#   url: https://signalbox:8050
+#   public_key: "77ab..."
 functions:
   order-total:
     runtime: wasm

@@ -1,6 +1,7 @@
 //! Runs the real binary with real functions.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use roundhouse::kept::sha256;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 /// Builds a function in this repository and gives the path of its component. That is a copy: on macOS
@@ -112,7 +114,13 @@ pub fn finish(verb: &str, yaml: &str) -> Output {
 
 impl Roundhouse {
     pub fn run(yaml: &str) -> Self {
+        Self::run_with(yaml, &[])
+    }
+
+    /// With these variables set for it.
+    pub fn run_with(yaml: &str, env: &[(&str, &str)]) -> Self {
         let (mut command, dir) = command("run", yaml);
+        command.envs(env.iter().copied());
         let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
         // It may have connected to stationmaster before that.
@@ -302,4 +310,135 @@ pub fn api_that(answer: impl Fn(usize) -> &'static str + Send + Sync + 'static) 
         }
     });
     api
+}
+
+const WASM: &str = "application/wasm";
+
+#[derive(Clone)]
+pub struct Answer {
+    pub status: u16,
+    pub headers: String,
+    pub body: Vec<u8>,
+}
+
+pub struct Request {
+    pub path: String,
+    pub token: Option<String>,
+}
+
+/// Answers with what the test puts there, and 404 otherwise.
+#[derive(Clone)]
+pub struct Registry {
+    pub address: String,
+    pub answers: Arc<Mutex<BTreeMap<String, Vec<Answer>>>>,
+    pub requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry = Self {
+            address: listener.local_addr().unwrap().to_string(),
+            answers: Arc::default(),
+            requests: Arc::default(),
+        };
+        let serving = registry.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let Some(Ok(first)) = lines.next() else {
+                    continue;
+                };
+                let path = first.split(' ').nth(1).unwrap().to_string();
+                let headers = lines.map_while(Result::ok).take_while(|l| !l.is_empty());
+                let token = headers
+                    .filter_map(|line| Some(line.strip_prefix("marshalyard-token: ")?.to_string()))
+                    .last();
+                let answer = serving.answer(&path);
+                let request = Request { path, token };
+                serving.requests.lock().unwrap().push(request);
+                let _ = send(stream, &answer);
+            }
+        });
+        registry
+    }
+
+    /// The last answer for a path is given again and again.
+    pub fn answer(&self, path: &str) -> Answer {
+        let mut answers = self.answers.lock().unwrap();
+        match answers.get_mut(path) {
+            Some(all) if all.len() > 1 => all.remove(0),
+            Some(all) => all[0].clone(),
+            None => error(404, "there is no such image"),
+        }
+    }
+
+    pub fn set(&self, path: &str, answers: Vec<Answer>) {
+        self.answers.lock().unwrap().insert(path.into(), answers);
+    }
+
+    /// Puts bytes in the repository `shop/f` and gives their digest.
+    pub fn put(&self, kind: &str, body: &[u8]) -> String {
+        let digest = format!("sha256:{}", sha256(body));
+        self.set(&format!("/v2/shop/f/{kind}/{digest}"), vec![ok(body)]);
+        digest
+    }
+
+    /// Puts an image with one file there, and gives its reference.
+    pub fn image(&self, media_type: &str, code: &[u8], size: usize) -> String {
+        let digest = self.put("blobs", code);
+        let layer = json!({"mediaType": media_type, "digest": digest, "size": size});
+        let image = json!({"schemaVersion": 2, "layers": [layer]});
+        self.reference(&self.put("manifests", image.to_string().as_bytes()))
+    }
+
+    /// The function of the tests.
+    pub fn function(&self) -> String {
+        let code = std::fs::read(function()).unwrap();
+        self.image(WASM, &code, code.len())
+    }
+
+    pub fn reference(&self, digest: &str) -> String {
+        format!("{}/shop/f@{digest}", self.address)
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().map(|r| r.path.clone()).collect()
+    }
+
+    /// A config with one function. `settings` are more of the registry's.
+    pub fn config(&self, storage: &Path, component: &str, settings: &str) -> String {
+        config(storage, "", "", Path::new(component))
+            + &format!(
+                "registries: {{ '{}': {{ plain_http: true{settings} }} }}\n",
+                self.address
+            )
+    }
+}
+
+pub fn ok(body: &[u8]) -> Answer {
+    Answer {
+        status: 200,
+        headers: String::new(),
+        body: body.into(),
+    }
+}
+
+pub fn error(status: u16, message: &str) -> Answer {
+    let body = json!({"errors": [{"code": "X", "message": message}]});
+    Answer {
+        status,
+        ..ok(body.to_string().as_bytes())
+    }
+}
+
+fn send(mut to: impl Write, answer: &Answer) -> std::io::Result<()> {
+    let (status, headers) = (answer.status, &answer.headers);
+    let length = answer.body.len();
+    write!(
+        to,
+        "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {length}\r\n{headers}\r\n"
+    )?;
+    to.write_all(&answer.body)
 }

@@ -2,22 +2,24 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use telegraph::connection::Times;
+use telegraph::connection::{Follower, Times};
 use telegraph::guard::{component, Guard};
 use telegraph::identity::{Identity, Key};
 use telegraph::process;
 use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
 
-use roundhouse::config::{Config, Function};
+use roundhouse::config::Config;
 use roundhouse::kept::make_dir;
 use roundhouse::registry::Fetcher;
 use roundhouse::runtime::wasm::{Room, Wasm};
-use roundhouse::runtime::{Limits, Runtime, Spec};
+use roundhouse::runtime::Runtime;
 use roundhouse::server::{Hosted, Loaded, Server, State};
+use roundhouse::signalbox::{to_follow, Told};
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
 
@@ -60,7 +62,7 @@ fn load(path: &str) -> Result<Config, String> {
 
 /// What runs functions, and what about it cannot change.
 struct Engine {
-    wasm: Wasm,
+    wasm: Arc<Wasm>,
     room: Room,
     ttl: Duration,
 }
@@ -84,13 +86,14 @@ async fn prepare(
     } else {
         let storage = keep.then_some(&config.storage);
         let wasm = Wasm::new(room, storage, Fetcher::new(storage, me)?)?;
+        let wasm = Arc::new(wasm);
         Arc::new(Engine { wasm, room, ttl })
     };
     let mut functions = BTreeMap::new();
     for (name, function) in &config.functions {
         let old = before.and_then(|(loaded, _)| loaded.functions.get(name));
         let response = config.server.max_response_size;
-        let hosted = host(&engine.wasm, name, function, response, old).await;
+        let hosted = Hosted::load(&*engine.wasm, name, function, response, old).await;
         let hosted = hosted.map_err(|problem| format!("function `{name}`: {problem}"))?;
         functions.insert(name.clone(), hosted);
     }
@@ -99,40 +102,6 @@ async fn prepare(
         functions,
     };
     Ok((loaded, engine))
-}
-
-/// Loads one function, unless `old` is the same.
-async fn host(
-    runtime: &dyn Runtime,
-    name: &str,
-    function: &Function,
-    response: usize,
-    old: Option<&Hosted>,
-) -> Result<Hosted, String> {
-    let spec = Spec {
-        name: name.into(),
-        source: function.source.clone(),
-        env: function.env.clone(),
-        allow_http: function.allow_http.clone(),
-        limits: Limits {
-            time: function.timeout,
-            memory: function.memory,
-            response,
-        },
-    };
-    let started = Instant::now();
-    // Before it is read to be run. If it is replaced in between, the next reload sees that.
-    let from = (spec.clone(), runtime.version(&spec.source)?);
-    if let Some(same) = old.and_then(|old| old.again(&from, function.concurrency)) {
-        return Ok(same);
-    }
-    let prepared = runtime.prepare(&spec).await?;
-    Ok(Hosted::new(
-        prepared,
-        from,
-        function.concurrency,
-        started.elapsed(),
-    ))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -209,6 +178,31 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     eprintln!("listening on {address}");
 
     let state = server.state();
+    let follower = match (&config.signalbox, &me) {
+        (Some(signalbox), Some(me)) => {
+            let starting = Arc::new(AtomicBool::new(true));
+            let told = Told::new(
+                signalbox.clone(),
+                &config.server,
+                state.clone(),
+                engine.wasm.clone(),
+                starting.clone(),
+            );
+            let told_by =
+                to_follow(signalbox, me.clone()).map_err(|problem| problem.to_string())?;
+            let copy = config.storage.path.join("signalbox.json");
+            // What was there before runs before anything is answered.
+            let opened = tokio::select! {
+                opened = Follower::open(told_by, copy.clone(), told) => opened,
+                () = end.asked() => return Ok(()),
+            };
+            let follower = opened.map_err(|error| format!("{}: {error}", copy.display()))?;
+            starting.store(false, Ordering::Relaxed);
+            Some(follower)
+        }
+        _ => None,
+    };
+    let follower = follower.map(|follower| tokio::spawn(follower.run()));
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(server.run_until(async {
         let _ = stopped.await;
@@ -238,6 +232,9 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         }
     }
     eprintln!("stopping");
+    if let Some(follower) = follower {
+        follower.abort();
+    }
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;
@@ -262,10 +259,15 @@ async fn reload(
         ("storage.path", new.storage.path == first.storage.path),
         ("stationmaster", new.stationmaster == first.stationmaster),
         ("tracing", new.tracing == first.tracing),
+        ("signalbox", new.signalbox == first.signalbox),
     ] {
         if !same {
             return Err(format!("{field}: a change needs a restart"));
         }
+    }
+    // What is served is from signalbox, and what was read here would replace it.
+    if first.signalbox.is_some() {
+        return Err("with signalbox, a change of the config needs a restart".into());
     }
     let old = state.loaded();
     let (loaded, engine) = prepare(&new, true, me, Some((&*old, engine))).await?;

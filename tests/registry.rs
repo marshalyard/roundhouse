@@ -2,11 +2,9 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant, SystemTime};
 
 use roundhouse::kept::sha256;
@@ -21,108 +19,11 @@ const WASM: &str = "application/wasm";
 const DONE: &str = "reloaded the config";
 const REFUSED: &str = "reload refused";
 
-#[derive(Clone)]
-struct Answer {
-    status: u16,
-    headers: String,
-    body: Vec<u8>,
+trait Refuses {
+    fn refuses(&self, component: &str, reason: &str);
 }
 
-struct Request {
-    path: String,
-    token: Option<String>,
-}
-
-/// Answers with what the test puts there, and 404 otherwise.
-#[derive(Clone)]
-struct Registry {
-    address: String,
-    answers: Arc<Mutex<BTreeMap<String, Vec<Answer>>>>,
-    requests: Arc<Mutex<Vec<Request>>>,
-}
-
-impl Registry {
-    fn new() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let registry = Self {
-            address: listener.local_addr().unwrap().to_string(),
-            answers: Arc::default(),
-            requests: Arc::default(),
-        };
-        let serving = registry.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().map_while(Result::ok) {
-                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-                let Some(Ok(first)) = lines.next() else {
-                    continue;
-                };
-                let path = first.split(' ').nth(1).unwrap().to_string();
-                let headers = lines.map_while(Result::ok).take_while(|l| !l.is_empty());
-                let token = headers
-                    .filter_map(|line| Some(line.strip_prefix("marshalyard-token: ")?.to_string()))
-                    .last();
-                let answer = serving.answer(&path);
-                let request = Request { path, token };
-                serving.requests.lock().unwrap().push(request);
-                let _ = send(stream, &answer);
-            }
-        });
-        registry
-    }
-
-    /// The last answer for a path is given again and again.
-    fn answer(&self, path: &str) -> Answer {
-        let mut answers = self.answers.lock().unwrap();
-        match answers.get_mut(path) {
-            Some(all) if all.len() > 1 => all.remove(0),
-            Some(all) => all[0].clone(),
-            None => error(404, "there is no such image"),
-        }
-    }
-
-    fn set(&self, path: &str, answers: Vec<Answer>) {
-        self.answers.lock().unwrap().insert(path.into(), answers);
-    }
-
-    /// Puts bytes in the repository `shop/f` and gives their digest.
-    fn put(&self, kind: &str, body: &[u8]) -> String {
-        let digest = format!("sha256:{}", sha256(body));
-        self.set(&format!("/v2/shop/f/{kind}/{digest}"), vec![ok(body)]);
-        digest
-    }
-
-    /// Puts an image with one file there, and gives its reference.
-    fn image(&self, media_type: &str, code: &[u8], size: usize) -> String {
-        let digest = self.put("blobs", code);
-        let layer = json!({"mediaType": media_type, "digest": digest, "size": size});
-        let image = json!({"schemaVersion": 2, "layers": [layer]});
-        self.reference(&self.put("manifests", image.to_string().as_bytes()))
-    }
-
-    /// The function of the tests.
-    fn function(&self) -> String {
-        let code = std::fs::read(function()).unwrap();
-        self.image(WASM, &code, code.len())
-    }
-
-    fn reference(&self, digest: &str) -> String {
-        format!("{}/shop/f@{digest}", self.address)
-    }
-
-    fn paths(&self) -> Vec<String> {
-        let requests = self.requests.lock().unwrap();
-        requests.iter().map(|r| r.path.clone()).collect()
-    }
-
-    /// A config with one function. `settings` are more of the registry's.
-    fn config(&self, storage: &Path, component: &str, settings: &str) -> String {
-        config(storage, "", "", Path::new(component))
-            + &format!(
-                "registries: {{ '{}': {{ plain_http: true{settings} }} }}\n",
-                self.address
-            )
-    }
-
+impl Refuses for Registry {
     /// What `check` says about a function that cannot be fetched.
     #[track_caller]
     fn refuses(&self, component: &str, reason: &str) {
@@ -135,32 +36,6 @@ impl Registry {
             "{text}"
         );
     }
-}
-
-fn ok(body: &[u8]) -> Answer {
-    Answer {
-        status: 200,
-        headers: String::new(),
-        body: body.into(),
-    }
-}
-
-fn error(status: u16, message: &str) -> Answer {
-    let body = json!({"errors": [{"code": "X", "message": message}]});
-    Answer {
-        status,
-        ..ok(body.to_string().as_bytes())
-    }
-}
-
-fn send(mut to: impl Write, answer: &Answer) -> std::io::Result<()> {
-    let (status, headers) = (answer.status, &answer.headers);
-    let length = answer.body.len();
-    write!(
-        to,
-        "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {length}\r\n{headers}\r\n"
-    )?;
-    to.write_all(&answer.body)
 }
 
 #[test]
