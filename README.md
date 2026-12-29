@@ -181,6 +181,7 @@ say nothing themselves.
 - **It goes on while signalbox is down.** What it was told is kept in `storage.path`, and loaded before anything is
   answered after a restart.
 - **A change of this file needs a restart,** and `SIGHUP` is refused.
+- **signalbox is told how roundhouse is,** ready or not and which version, every 15 s. `yard status` shows it.
 
 ## With pointsman
 

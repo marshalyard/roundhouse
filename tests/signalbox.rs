@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use telegraph::connection::{Apply, Id, Item, Progress};
+use telegraph::connection::{Apply, Health, Id, Item, Progress};
 use telegraph::guard::component;
 use telegraph::identity::{Identity, Key, SHORT};
 use telegraph::testing::{signs, Followed, Stationmaster, TIMES};
@@ -163,6 +163,19 @@ fn what_signalbox_says_is_served_and_kept() {
     assert!(yard.storage.join("signalbox.json").exists());
     yard.start();
     assert_eq!(yard.call(&format!("{F}/env")).json()["GREETING"], "again");
+}
+
+#[test]
+fn signalbox_is_told_how_it_is() {
+    let yard = Yard::new(&[]);
+    let health = || yard.signalbox.feed.seen().health;
+    within(Duration::from_secs(20), "it says", || health().is_some());
+    let well = Health {
+        ready: true,
+        reason: String::new(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    assert_eq!(health(), Some(well));
 }
 
 #[test]

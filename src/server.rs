@@ -257,14 +257,18 @@ impl Server {
     }
 }
 
+/// Why it cannot take calls, if it cannot, as `/readyz` says and as signalbox is told. It is ready as
+/// soon as it listens: every function is loaded before that.
+pub fn readiness() -> Result<(), String> {
+    Ok(())
+}
+
 async fn respond(state: &State, request: Request<Incoming>) -> Reply {
-    // Ready as soon as it listens: every function is loaded before that.
-    let ready = || Ok(());
     let metrics = || {
         let spans = state.tracer.counts();
         state.metrics.render(spans, state.guard.as_ref())
     };
-    if let Some(answer) = operate(&request, ready, metrics) {
+    if let Some(answer) = operate(&request, readiness, metrics) {
         return answer;
     }
     let parent = request.headers().get(TRACEPARENT);

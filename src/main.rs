@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use telegraph::connection::{Follower, Times};
+use telegraph::connection::{Follower, Health, Times, Usage};
 use telegraph::guard::{component, Guard};
 use telegraph::identity::{Identity, Key};
 use telegraph::process;
@@ -18,7 +18,7 @@ use roundhouse::kept::make_dir;
 use roundhouse::registry::Fetcher;
 use roundhouse::runtime::wasm::{Room, Wasm};
 use roundhouse::runtime::Runtime;
-use roundhouse::server::{Hosted, Loaded, Server, State};
+use roundhouse::server::{readiness, Hosted, Loaded, Server, State};
 use roundhouse::signalbox::Told;
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
@@ -138,6 +138,15 @@ fn run(path: &str) -> Result<(), String> {
     result
 }
 
+fn health() -> Health {
+    let reason = readiness().err();
+    Health {
+        ready: reason.is_none(),
+        reason: reason.unwrap_or_default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
 async fn serve(path: &str, config: Config) -> Result<(), String> {
     let tracer = match &config.tracing {
         Some(tracing) => Tracer::start("roundhouse", env!("CARGO_PKG_VERSION"), tracing)
@@ -200,7 +209,8 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             };
             let follower = opened.map_err(|error| format!("{}: {error}", copy.display()))?;
             starting.store(false, Ordering::Relaxed);
-            Some(follower)
+            // signalbox is told how this is, with each report. Nothing is counted for it yet.
+            Some(follower.telling(health, Usage::default()))
         }
         _ => None,
     };
