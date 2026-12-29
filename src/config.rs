@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use http::Uri;
 use serde::Deserialize;
-use telegraph::config::{address, duration, parse, size, Check, StationmasterFile, TracingFile};
+use telegraph::config::{
+    address, duration, parse, size, Check, SignalboxFile, StationmasterFile, TracingFile,
+};
 pub use telegraph::config::{Errors, Tracing};
 use telegraph::guard::{component, Settings};
-use telegraph::identity::{Name, PublicKey};
+use telegraph::identity::Name;
 use telegraph::tenant::{check_name, key, DEFAULT};
 
 use crate::registry::{digits, Reference};
@@ -31,9 +33,8 @@ pub struct Config {
 /// The server that says which functions there are, and what of this file holds for them too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signalbox {
-    pub url: Uri,
-    /// What it signs with.
-    pub key: PublicKey,
+    /// Where it is, and what it signs with.
+    pub server: telegraph::config::Signalbox,
     defaults: Limits,
     registries: BTreeMap<String, RegistryFile>,
 }
@@ -135,13 +136,6 @@ struct File {
     #[serde(default)]
     tracing: TracingFile,
     signalbox: Option<SignalboxFile>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignalboxFile {
-    url: String,
-    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -304,33 +298,14 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         }
     }
 
-    let signalbox = file.signalbox.and_then(|raw| {
-        if stationmaster.is_none() {
-            check.fail("signalbox", "needs the `stationmaster` section");
-        }
-        if defaults.memory > server.max_memory {
-            check.fail("defaults.memory", "is more than server.max_memory");
-        }
-        let url = check.text("signalbox.url", &raw.url).and_then(|text| {
-            let url = text
-                .parse::<Uri>()
-                .ok()
-                .filter(|url| Origin::of(url).is_some());
-            if url.is_none() {
-                let problem = "is not an address such as https://signalbox:8050";
-                check.fail("signalbox.url", problem);
-            }
-            url
-        });
-        let field = "signalbox.public_key";
-        let public = check.text(field, &raw.public_key)?.parse();
-        let public = public.map_err(|problem: String| check.fail(field, &problem));
-        Some(Signalbox {
-            url: url?,
-            key: public.ok()?,
-            defaults,
-            registries,
-        })
+    if file.signalbox.is_some() && defaults.memory > server.max_memory {
+        check.fail("defaults.memory", "is more than server.max_memory");
+    }
+    let signalbox = check.signalbox(file.signalbox, stationmaster.is_some());
+    let signalbox = signalbox.map(|server| Signalbox {
+        server,
+        defaults,
+        registries,
     });
 
     if !says_most {

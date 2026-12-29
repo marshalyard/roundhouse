@@ -19,7 +19,7 @@ use roundhouse::registry::Fetcher;
 use roundhouse::runtime::wasm::{Room, Wasm};
 use roundhouse::runtime::Runtime;
 use roundhouse::server::{Hosted, Loaded, Server, State};
-use roundhouse::signalbox::{to_follow, Told};
+use roundhouse::signalbox::Told;
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
 
@@ -188,8 +188,10 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
                 engine.wasm.clone(),
                 starting.clone(),
             );
-            let told_by =
-                to_follow(signalbox, me.clone()).map_err(|problem| problem.to_string())?;
+            let told_by = signalbox
+                .server
+                .to_follow(me.clone())
+                .map_err(|problem| problem.to_string())?;
             let copy = config.storage.path.join("signalbox.json");
             // What was there before runs before anything is answered.
             let opened = tokio::select! {

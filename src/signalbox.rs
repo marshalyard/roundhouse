@@ -8,10 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
-use telegraph::client::http;
-use telegraph::connection::{Apply, Id, Item, Progress, Server, Times};
-use telegraph::guard::component;
-use telegraph::identity::Identity;
+use telegraph::connection::{Apply, Id, Item, Progress};
 use telegraph::tenant::key;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -20,19 +17,6 @@ use crate::config::{self, named, Function, Signalbox};
 use crate::runtime::wasm::Wasm;
 use crate::runtime::Runtime;
 use crate::server::{Hosted, State};
-
-/// The signalbox of the config, to be followed by `me`.
-pub fn to_follow(signalbox: &Signalbox, me: Identity) -> std::io::Result<Server> {
-    let plain = signalbox.url.scheme_str() == Some("http");
-    Ok(Server {
-        url: signalbox.url.clone(),
-        client: http(!plain)?.0,
-        identity: me,
-        name: component("signalbox").expect("a name"),
-        key: signalbox.key.clone(),
-        times: Times::default(),
-    })
-}
 
 /// Serves what signalbox says.
 pub struct Told {

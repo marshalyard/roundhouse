@@ -10,15 +10,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::Request;
-use http_body_util::Either;
-use hyper::body::Incoming;
 use serde_json::{json, Value};
-use telegraph::connection::{Apply, Claim, Feed, Id, Item, Progress, Times, CONNECT, REPORT};
+use telegraph::connection::{Apply, Id, Item, Progress};
 use telegraph::guard::component;
 use telegraph::identity::{Identity, Key, SHORT};
-use telegraph::server::{read, serve};
-use telegraph::testing::{signs, Stationmaster, TIMES};
+use telegraph::testing::{signs, Followed, Stationmaster, TIMES};
 use telegraph::trace::Tracer;
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -34,83 +30,9 @@ use common::*;
 const CI: &str = "stationmaster:shop:account/ci";
 const F: &str = "/tenants/shop/functions/f";
 
-/// Sends to roundhouse what the test says, and hears what it reports.
-struct Signalbox {
-    feed: Feed,
-    address: String,
-    key: Arc<Key>,
-    revision: u64,
-}
-
-impl Signalbox {
-    fn new(runtime: &Runtime, folder: &TempDir) -> Self {
-        let key = Arc::new(Key::open(&folder.path().join("signalbox.key")).unwrap());
-        let now = Claim {
-            identity: "test".into(),
-            revision: 0,
-        };
-        let to = component("roundhouse").unwrap();
-        let feed = Feed::new(to, key.clone(), now, Vec::new(), Times::default());
-        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"));
-        let listener = listener.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let handler = feed.clone();
-        let handle = move |request: Request<Incoming>| {
-            let feed = handler.clone();
-            async move {
-                match request.uri().path() {
-                    CONNECT => feed.connect(request.uri().query()).map(Either::Right),
-                    REPORT => match read(request.into_body(), 1 << 20, SHORT).await {
-                        Ok(body) => feed.report(&body).map(Either::Left),
-                        Err(refusal) => refusal.map(Either::Left),
-                    },
-                    path => panic!("asked for {path}"),
-                }
-            }
-        };
-        runtime.spawn(serve(listener, 8, std::future::pending(), handle));
-        Self {
-            feed,
-            address,
-            key,
-            revision: 0,
-        }
-    }
-
-    fn set(&mut self, name: &str, spec: Value) {
-        self.revision += 1;
-        let item = item(name, self.revision, spec);
-        self.feed.set(item).unwrap();
-    }
-
-    fn remove(&mut self, name: &str) {
-        self.revision += 1;
-        self.feed
-            .remove(&item(name, 0, Value::Null).id, self.revision)
-            .unwrap();
-    }
-
-    /// Waits until roundhouse has dealt with everything, and gives what it refuses.
-    #[track_caller]
-    fn settled(&self) -> Vec<String> {
-        within(Duration::from_secs(60), "roundhouse follows", || {
-            let seen = self.feed.seen();
-            seen.revision == Some(self.revision) && seen.working.is_empty()
-        });
-        let refused = self.feed.seen().refused;
-        refused.into_iter().map(|refusal| refusal.reason).collect()
-    }
-}
-
-fn item(name: &str, revision: u64, spec: Value) -> Item {
-    Item {
-        id: Id {
-            kind: "function".into(),
-            name: format!("roundhouse:shop:function/{name}"),
-        },
-        revision,
-        spec,
-    }
+/// What signalbox calls the function `name` of `shop`.
+fn named(name: &str) -> String {
+    format!("roundhouse:shop:function/{name}")
 }
 
 fn spec(component: &str) -> Value {
@@ -120,7 +42,7 @@ fn spec(component: &str) -> Value {
 /// A roundhouse that is told by `signalbox`, and lets `ci` call what is in `shop`.
 struct Yard {
     roundhouse: Option<Roundhouse>,
-    signalbox: Signalbox,
+    signalbox: Followed,
     registry: Registry,
     stationmaster: Stationmaster,
     yaml: String,
@@ -135,7 +57,8 @@ impl Yard {
         let runtime = Runtime::new().unwrap();
         let folder = TempDir::new().unwrap();
         let storage = folder.path().join("storage");
-        let signalbox = Signalbox::new(&runtime, &folder);
+        let signalbox = Followed::new("signalbox", "roundhouse", &storage, folder.path(), TIMES);
+        let signalbox = runtime.block_on(signalbox);
         let registry = Registry::new();
         let stationmaster = Stationmaster::new("roundhouse", &storage, folder.path(), TIMES);
         let mut stationmaster = runtime.block_on(stationmaster);
@@ -162,7 +85,7 @@ impl Yard {
             stationmaster.address,
             stationmaster.identity.key.public(),
             signalbox.address,
-            signalbox.key.public(),
+            signalbox.identity.key.public(),
         );
         let mut yard = Self {
             roundhouse: None,
@@ -182,6 +105,25 @@ impl Yard {
         let env = [("TENANT_SHOP__GREETING", "hello")];
         self.roundhouse = Some(Roundhouse::run_with(&self.yaml, &env));
         self.runtime.block_on(self.stationmaster.settled());
+    }
+
+    fn set(&mut self, name: &str, spec: Value) {
+        self.signalbox.set("function", &named(name), spec);
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.signalbox.remove("function", &named(name));
+    }
+
+    /// Waits until roundhouse has dealt with everything, and gives what it refuses.
+    #[track_caller]
+    fn settled(&self) -> Vec<String> {
+        self.runtime.block_on(self.signalbox.settled());
+        within(Duration::from_secs(60), "roundhouse follows", || {
+            self.signalbox.feed.seen().working.is_empty()
+        });
+        let refused = self.signalbox.feed.seen().refused;
+        refused.into_iter().map(|refusal| refusal.reason).collect()
     }
 
     fn roundhouse(&self) -> &Roundhouse {
@@ -204,14 +146,14 @@ fn what_signalbox_says_is_served_and_kept() {
     let code = yard.registry.function();
     let mut with_env = spec(&code);
     with_env["env"] = json!({"GREETING": "${TENANT_SHOP__GREETING} there"});
-    yard.signalbox.set("f", with_env.clone());
-    assert_eq!(yard.signalbox.settled(), Vec::<String>::new());
+    yard.set("f", with_env.clone());
+    assert_eq!(yard.settled(), Vec::<String>::new());
     let seen = yard.call(&format!("{F}/env")).json();
     assert_eq!(seen["GREETING"], "hello there");
 
     with_env["env"] = json!({"GREETING": "again"});
-    yard.signalbox.set("f", with_env);
-    yard.signalbox.settled();
+    yard.set("f", with_env);
+    yard.settled();
     assert_eq!(yard.call(&format!("{F}/env")).json()["GREETING"], "again");
 
     // It starts from its copy, with neither signalbox nor the registry.
@@ -226,11 +168,11 @@ fn what_signalbox_says_is_served_and_kept() {
 #[test]
 fn what_is_removed_is_no_longer_served() {
     let mut yard = Yard::new(&[]);
-    yard.signalbox.set("f", spec(&yard.registry.function()));
-    yard.signalbox.settled();
+    yard.set("f", spec(&yard.registry.function()));
+    yard.settled();
     assert_eq!(yard.call(F).status, 200);
-    yard.signalbox.remove("f");
-    yard.signalbox.settled();
+    yard.remove("f");
+    yard.settled();
     assert_eq!(yard.call(F).status, 404);
 }
 
@@ -242,8 +184,8 @@ fn a_registry_that_never_answers_holds_up_no_other() {
     let mut yard = Yard::new(&[&silent_address]);
     let digest = format!("sha256:{}", "a".repeat(64));
     let stuck = format!("{silent_address}/shop/f@{digest}");
-    yard.signalbox.set("stuck", spec(&stuck));
-    yard.signalbox.set("f", spec(&yard.registry.function()));
+    yard.set("stuck", spec(&stuck));
+    yard.set("f", spec(&yard.registry.function()));
     within(Duration::from_secs(20), "the other is served", || {
         yard.call(F).status == 200
     });
@@ -260,8 +202,8 @@ fn a_registry_that_never_answers_holds_up_no_other() {
 fn what_a_tenant_may_not_ask_for_is_refused() {
     let mut yard = Yard::new(&[]);
     let code = yard.registry.function();
-    yard.signalbox.set("f", spec(&code));
-    yard.signalbox.settled();
+    yard.set("f", spec(&code));
+    yard.settled();
     let with = |field: &str, value: Value| {
         let mut all = spec(&code);
         all[field] = value;
@@ -283,8 +225,8 @@ fn what_a_tenant_may_not_ask_for_is_refused() {
         (with("memory", json!("1GiB")), "server.max_memory"),
         (with("cod", json!("x")), "unknown field"),
     ] {
-        yard.signalbox.set("f", bad.clone());
-        let refused = yard.signalbox.settled();
+        yard.set("f", bad.clone());
+        let refused = yard.settled();
         assert!(
             refused.len() == 1 && refused[0].contains(reason),
             "{bad}: {refused:?}"
@@ -350,7 +292,14 @@ fn what_failed_is_tried_again_and_refused_until_it_works() {
             Arc::new(wasm),
             Arc::new(AtomicBool::new(false)),
         );
-        let item = item("f", 1, spec(&code));
+        let item = Item {
+            id: Id {
+                kind: "function".into(),
+                name: named("f"),
+            },
+            revision: 1,
+            spec: spec(&code),
+        };
         let working = Ok(Progress::Working("fetching its code".into()));
         assert_eq!(told.set(&item).await, working);
         assert_eq!(told.ended().await, item.id);
