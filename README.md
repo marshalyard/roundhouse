@@ -182,6 +182,9 @@ say nothing themselves.
   answered after a restart.
 - **A change of this file needs a restart,** and `SIGHUP` is refused.
 - **signalbox is told how roundhouse is,** ready or not and which version, every 15 s. `yard status` shows it.
+- **And what each function used:** calls, how many failed, how many were turned away as too many ran, and the run time.
+  `yard usage` shows it. A call failed if it answered 5xx, crashed, ran too long or answered too much. What was not told
+  before a crash, at most 15 s of it, is lost, so this is not for billing.
 
 ## With pointsman
 

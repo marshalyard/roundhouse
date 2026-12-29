@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use telegraph::connection::{Follower, Health, Times, Usage};
+use telegraph::connection::{Follower, Health, Times};
 use telegraph::guard::{component, Guard};
 use telegraph::identity::{Identity, Key};
 use telegraph::process;
@@ -209,8 +209,8 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             };
             let follower = opened.map_err(|error| format!("{}: {error}", copy.display()))?;
             starting.store(false, Ordering::Relaxed);
-            // signalbox is told how this is, with each report. Nothing is counted for it yet.
-            Some(follower.telling(health, Usage::default()))
+            // signalbox is told how this is and what was used, with each report.
+            Some(follower.telling(health, state.metrics.totals()))
         }
         _ => None,
     };

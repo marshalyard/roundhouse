@@ -3,12 +3,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use telegraph::connection::{Apply, Health, Id, Item, Progress};
@@ -176,6 +176,51 @@ fn signalbox_is_told_how_it_is() {
         version: env!("CARGO_PKG_VERSION").into(),
     };
     assert_eq!(health(), Some(well));
+}
+
+#[test]
+fn signalbox_is_told_what_was_used() {
+    let mut yard = Yard::new(&[]);
+    let mut one_at_a_time = spec(&yard.registry.function());
+    one_at_a_time["concurrency"] = 1.into();
+    yard.set("f", one_at_a_time);
+    yard.settled();
+    assert_eq!(yard.call(F).status, 200);
+    assert_eq!(yard.call(F).status, 200);
+    assert_eq!(yard.call(&format!("{F}/fail")).status, 502);
+    assert_eq!(yard.call(&format!("{F}/crash")).status, 500);
+    // What reaches no function is nobody's usage.
+    assert_eq!(yard.call("/tenants/shop/functions/g").status, 404);
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| yard.call(&format!("{F}/wait")).status);
+        within(Duration::from_secs(10), "one is turned away", || {
+            yard.call(F).status == 429
+        });
+        assert_eq!(slow.join().unwrap(), 200);
+    });
+
+    let mut used = BTreeMap::new();
+    let mut runs = BTreeSet::new();
+    let started = Instant::now();
+    loop {
+        for one in yard.signalbox.feed.take_used() {
+            assert_eq!(one.total.tenant, "shop");
+            assert_eq!(one.total.resource, "function/f");
+            runs.insert(one.run);
+            used.insert(one.total.measure, one.total.number);
+        }
+        // The slow one took a second.
+        if used.get("run_ms").is_some_and(|&ms| ms >= 1000) && used.contains_key("throttled") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{used:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(runs.len(), 1);
+    // Four before the slow one, that one, and any that was let in before it was.
+    let calls = used["calls"];
+    assert!(calls >= 5, "{used:?}");
+    assert_eq!(used["failed"], 2, "{used:?}");
 }
 
 #[test]
