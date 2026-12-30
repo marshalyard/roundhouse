@@ -229,11 +229,8 @@ fn a_function_calls_only_the_addresses_it_is_allowed() {
     assert_eq!(fetch(format!("https://{}/", allowed.address)), "refused");
     assert!(other.received.lock().unwrap().is_empty(), "it connected");
     // Whoever runs the function has to know what to allow.
-    let refused = format!("f: refused a request to http://{}", other.address);
-    eventually("the reason", || {
-        let lines = roundhouse.lines.lock().unwrap();
-        lines.iter().any(|line| line.starts_with(&refused))
-    });
+    let refused = format!(": refused a request to http://{}", other.address);
+    eventually("the reason", || roundhouse.says(&refused));
 }
 
 #[test]
@@ -281,22 +278,61 @@ fn a_function_reaches_only_what_it_was_given() {
 }
 
 #[test]
-fn what_a_function_prints_is_logged_with_its_name() {
+fn what_a_function_prints_is_logged_with_the_time_and_the_call() {
+    const ABOUT: &str = "roundhouse:default:function/f";
     let roundhouse = Roundhouse::with("", "");
-    let logged = |line: &str| roundhouse.lines.lock().unwrap().iter().any(|l| l == line);
-    roundhouse.get("/functions/f/print");
-    eventually("stdout", || logged("f: to stdout"));
+    let logged = |text: &str| roundhouse.logged(text);
+    roundhouse.send(&post("/functions/f/print", "ce-id: A-1042\r\n", ""));
+    eventually("stdout", || logged("to stdout").is_some());
     // Escaped, so that a function cannot act on the terminal or pretend to be another line.
-    eventually("stderr", || logged("f: to stderr \\u{1b}[31mred"));
+    eventually("stderr", || logged("to stderr \\u{1b}[31mred").is_some());
+    let first = logged("to stdout").unwrap();
+    let [time, about, call, trace, event] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    assert!(time.ends_with('Z') && time.len() == 24, "{time}");
+    assert_eq!(about, ABOUT);
+    assert_eq!(call.strip_prefix("call=").unwrap().len(), 16);
+    assert_eq!(trace.strip_prefix("trace=").unwrap().len(), 32);
+    assert_eq!(event, "event=A-1042");
+    assert_eq!(logged("to stderr \\u{1b}[31mred").unwrap()[2], *call);
+
+    roundhouse.lines.lock().unwrap().clear();
+    roundhouse.get("/functions/f/print");
+    eventually("the next call", || logged("to stdout").is_some());
+    let next = logged("to stdout").unwrap();
+    assert_ne!(next[2], *call);
+    assert_ne!(next[3], *trace);
+    assert_eq!(next.len(), 4, "{next:?}");
+
     roundhouse.get("/functions/f/crash");
-    let lines = roundhouse.lines.clone();
-    eventually("the panic", || {
+    eventually("the panic", || roundhouse.says("on purpose"));
+    let failed = format!(" {ABOUT} level=error call=");
+    eventually("why it failed", || {
+        let lines = roundhouse.lines.lock().unwrap();
         lines
-            .lock()
-            .unwrap()
             .iter()
-            .any(|l| l.starts_with("f: ") && l.contains("on purpose"))
+            .any(|line| line.contains(&failed) && line.contains(": failed: "))
     });
+}
+
+#[test]
+fn secrets_that_it_was_given_are_not_logged() {
+    let settings = ", env: { KEY: '${API_KEY}', AUTH: 'Bearer ${API_KEY}', PIN: '${PIN}', \
+                    PLAIN: not-a-secret }";
+    let yaml = config(shared_storage(), "", settings, function());
+    let roundhouse = Roundhouse::run_with(&yaml, &[("API_KEY", "k-93hf7s2m"), ("PIN", "1234")]);
+    roundhouse.get("/functions/f/print-env");
+    for line in [
+        "KEY is ***",
+        "AUTH is Bearer ***",
+        // Too short to replace without spoiling other text.
+        "PIN is 1234",
+        "PLAIN is not-a-secret",
+    ] {
+        eventually(line, || roundhouse.logged(line).is_some());
+    }
+    assert!(!roundhouse.says("k-93hf7s2m"));
 }
 
 #[test]

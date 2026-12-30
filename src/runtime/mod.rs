@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response};
+use telegraph::log::{Level, Line};
+use telegraph::tenant;
 
 use crate::config::{Origin, Source};
 
@@ -35,8 +37,38 @@ pub trait Function: Send + Sync {
     fn call(
         &self,
         request: Request<Bytes>,
+        ids: Arc<Ids>,
         usage: Arc<Usage>,
     ) -> Task<'_, Result<Response<Bytes>, CallError>>;
+}
+
+/// What the lines of one call have in common.
+#[derive(Debug)]
+pub struct Ids {
+    pub call: String,
+    /// The one that the request came with, or a new one.
+    pub trace: String,
+    /// The `ce-id` of the event.
+    pub event: Option<String>,
+}
+
+impl Ids {
+    /// A line about `about` and this call.
+    pub fn line<'a>(&'a self, about: &'a str, level: Option<Level>) -> Line<'a> {
+        Line {
+            about,
+            level,
+            call: Some(&self.call),
+            trace: Some(&self.trace),
+            event: self.event.as_deref(),
+        }
+    }
+}
+
+/// The name of a function, by its key, as log lines and policies have it.
+pub fn about(key: &str) -> String {
+    let (tenant, function) = tenant::parts(key);
+    format!("roundhouse:{tenant}:function/{function}")
 }
 
 /// What a call has used. Kept up to date while it runs, so that it is known however it ends.
@@ -60,6 +92,8 @@ pub struct Spec {
     pub name: String,
     pub source: Source,
     pub env: BTreeMap<String, String>,
+    /// Values in `env` that must not show in its log.
+    pub secrets: Vec<String>,
     /// Where it may send HTTP requests. Every other request is refused.
     pub allow_http: Vec<Origin>,
     pub limits: Limits,

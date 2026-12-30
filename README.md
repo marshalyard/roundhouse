@@ -232,7 +232,7 @@ A function is a WebAssembly component that exports `wasi:http/incoming-handler` 
 [wstd](https://crates.io/crates/wstd) makes one from an `async fn`.
 
 Each call gets a fresh sandbox, and nothing is kept from one to the next. A function has no files
-and only the environment variables in its own `env`. What it prints is logged under its name, up to
+and only the environment variables in its own `env`. What it prints is [logged](#logs), up to
 64 KiB a call.
 
 It can send HTTP requests only to the addresses in its `allow_http`, such as
@@ -300,9 +300,25 @@ them is refused. With `signalbox` every reload is. The environment of a running 
 
 With `tracing.endpoint` set, each call is a span in its caller's trace, or starts a new one. The
 function receives a `traceparent` that names this span; passing it on to an API is up to the
-function. A failed call has an error status, and its log line ends with `trace_id=…`. A collector
+function. A failed call has an error status, and a [log line](#logs) with the trace. A collector
 that is down or slow costs spans, not calls. An `https` collector needs a certificate that the system
 trusts, so a private authority works once it is added there, or named in `SSL_CERT_FILE`.
+
+## Logs
+
+Each line that a function prints goes to standard error, with the time, the function, the call and its trace, and the
+event's ID if the request had a `ce-id`:
+
+```
+2026-12-30T15:04:05.123Z roundhouse:shop:function/resize call=9f2c… trace=4bf9… event=A-1042: resized 3 images
+2026-12-30T15:04:07.801Z roundhouse:shop:function/resize level=error call=a01b… trace=77d0…: stopped: it took too long
+```
+
+So `docker logs roundhouse | grep call=9f2c` shows one call. Every call has an ID and a trace ID, also with tracing
+off. A level is only on roundhouse's own lines about a function.
+
+A value that `env` took with `${NAME}`, or a file that is the whole value, shows as `***` if it has 8 characters or
+more. It is no protection against a function that prints it in another form, such as in base64.
 
 ## Plan
 

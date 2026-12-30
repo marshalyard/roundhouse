@@ -182,6 +182,14 @@ impl Roundhouse {
         eventually(outcome, || self.says(outcome));
     }
 
+    /// The first line about `f` that ends with `: {text}`, split into what comes before the text.
+    pub fn logged(&self, text: &str) -> Option<Vec<String>> {
+        let lines = self.lines.lock().unwrap();
+        let end = format!(": {text}");
+        let line = lines.iter().find_map(|line| line.strip_suffix(&end))?;
+        Some(line.split(' ').map(String::from).collect())
+    }
+
     pub fn metrics(&self) -> String {
         self.get("/metrics").body
     }

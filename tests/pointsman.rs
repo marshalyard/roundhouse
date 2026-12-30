@@ -114,8 +114,9 @@ fn a_function_receives_the_event() {
     pointsman.accept("1");
     let logged = || {
         let lines = roundhouse.lines.lock().unwrap();
-        let line = lines.iter().find_map(|line| line.strip_prefix("f: "))?;
-        serde_json::from_str::<Value>(line).ok()
+        // Everything after the first `: ` is what the function printed.
+        let mut texts = lines.iter().filter_map(|line| line.split_once(": "));
+        texts.find_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
     };
     eventually("the event", || logged().is_some());
     let seen = logged().unwrap();

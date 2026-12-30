@@ -17,6 +17,7 @@ use telegraph::access::Ask;
 use telegraph::guard::Guard;
 use telegraph::identity::{take, Name};
 use telegraph::live::Live;
+use telegraph::log::{self, Level};
 use telegraph::server::{answer, operate, read, same_token, serve, with, Reply};
 use telegraph::tenant::{key, split_path};
 use telegraph::trace::{self, Active, Context, Kind, Tracer};
@@ -24,7 +25,7 @@ use tokio::net::TcpListener;
 
 use crate::config;
 use crate::metrics::{Ended, Metrics};
-use crate::runtime::{CallError, Function, Limits, Runtime, Spec};
+use crate::runtime::{about, CallError, Function, Ids, Limits, Runtime, Spec};
 
 /// Functions are called at this followed by their name. Those of a tenant have it before this.
 const PATH: &str = "/functions/";
@@ -77,6 +78,7 @@ impl Hosted {
             name: name.into(),
             source: function.source.clone(),
             env: function.env.clone(),
+            secrets: function.secrets.clone(),
             allow_http: function.allow_http.clone(),
             limits: Limits {
                 time: function.timeout,
@@ -382,9 +384,21 @@ async fn handle(
     host.or_insert(HeaderValue::from_static("localhost"));
     let trace = head.headers.get(TRACEPARENT);
     let trace = trace.and_then(|v| trace::trace_id(v.to_str().ok()?));
+    let event = head.headers.get("ce-id").and_then(|v| v.to_str().ok());
+    let ids = Arc::new(Ids {
+        call: log::call_id(),
+        trace: trace.unwrap_or_else(log::trace_id),
+        event: event.map(String::from),
+    });
     let mut call = state.metrics.start(&name);
     let request = Request::from_parts(head, body);
-    let (ended, response, problem) = match hosted.function.call(request, call.usage.clone()).await {
+    let (ended, response, problem) = match {
+        hosted
+            .function
+            .call(request, ids.clone(), call.usage.clone())
+    }
+    .await
+    {
         Ok(response) => {
             let mut response = response.map(Full::new);
             response.extensions_mut().insert(FromFunction);
@@ -414,8 +428,8 @@ async fn handle(
                 ),
             };
             // The reason is for whoever runs the function. The caller may be anyone.
-            let trace = trace.map_or_else(String::new, |id| format!(" trace_id={id}"));
-            eprintln!("{name}: {problem}{trace}");
+            ids.line(&about(&name), Some(Level::Error))
+                .write(&problem.to_string());
             (ended, answer(status, text), Some(problem.to_string()))
         }
     };

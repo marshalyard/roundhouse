@@ -57,6 +57,12 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
             eprintln!("to stderr \u{1b}[31mred");
             String::new()
         }
+        "/print-env" => {
+            for (name, value) in std::env::vars() {
+                println!("{name} is {value}");
+            }
+            String::new()
+        }
         "/large" => "x".repeat(3 << 20),
         "/calls" => (CALLS.fetch_add(1, Ordering::Relaxed) + 1).to_string(),
         "/env" => json!(std::env::vars().collect::<BTreeMap<_, _>>()).to_string(),

@@ -63,6 +63,8 @@ pub struct Server {
 pub struct Function {
     pub source: Source,
     pub env: BTreeMap<String, String>,
+    /// What `env` took from variables and files, which its log must not show.
+    pub secrets: Vec<String>,
     /// How long one call may run.
     pub timeout: Duration,
     /// The most memory one call may use, in bytes.
@@ -391,6 +393,22 @@ fn own_variables(tenant: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What the `${…}` of `value` stand for, where `text` is `value` with them replaced.
+fn taken(check: &mut Check, field: &str, value: &str, text: &str) -> Vec<String> {
+    let names = value.split("${").skip(1);
+    let names = names.filter_map(|part| part.split_once('}').map(|(name, _)| name));
+    names
+        .filter_map(|name| {
+            if !name.starts_with("file:") {
+                return check.text(field, &format!("${{{name}}}"));
+            }
+            // A file is not read a second time, as it may have changed. So it is known only when
+            // it is the whole value.
+            (value == format!("${{{name}}}")).then(|| text.to_string())
+        })
+        .collect()
+}
+
 fn server(check: &mut Check, raw: ServerFile) -> Server {
     let listen = check.value(
         "server.listen",
@@ -489,13 +507,15 @@ fn function(
         .filter_map(|raw| origin(check, &field, raw))
         .collect();
     let mut env = BTreeMap::new();
+    let mut secrets = Vec::new();
     for (name, value) in raw.env {
         let field = format!("{at}.env.{name}");
         if name.is_empty() || name.contains(['=', '\0']) {
             check.fail(&field, "is not a name for a variable");
         }
-        if let Some(value) = check.text(&field, &value) {
-            env.insert(name, value);
+        if let Some(text) = check.text(&field, &value) {
+            secrets.extend(taken(check, &field, &value, &text));
+            env.insert(name, text);
         }
     }
     let source = match raw.runtime {
@@ -516,6 +536,7 @@ fn function(
     Some(Function {
         source,
         env,
+        secrets,
         timeout: limits.timeout,
         memory: limits.memory,
         concurrency: limits.concurrency,

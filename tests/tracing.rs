@@ -95,7 +95,7 @@ fn failures_are_marked_and_logged_with_the_trace() {
     let roundhouse = traced(&collector.address, ", timeout: 500ms");
     assert_eq!(call(&roundhouse, "f/sleep", "01").status, 504);
     assert_eq!(call(&roundhouse, "nothing", "01").status, 404);
-    let line = format!("f: stopped: it took too long trace_id={TRACE}");
+    let line = format!("trace={TRACE} event=7: stopped: it took too long");
     eventually("the log line", || roundhouse.says(&line));
     let spans = spans(roundhouse, &collector);
     let problems: Vec<_> = spans
