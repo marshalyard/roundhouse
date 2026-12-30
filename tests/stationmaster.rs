@@ -24,6 +24,11 @@ struct Station {
 
 impl Station {
     fn new(server: &str) -> Self {
+        Self::with(server, "")
+    }
+
+    /// `more` is further sections of the config.
+    fn with(server: &str, more: &str) -> Self {
         let runtime = Runtime::new().unwrap();
         let folder = TempDir::new().unwrap();
         let storage = folder.path().join("storage");
@@ -38,6 +43,7 @@ impl Station {
             stationmaster.address,
             stationmaster.identity.key.public(),
         ));
+        yaml.push_str(more);
         Self {
             roundhouse: Roundhouse::run(&yaml),
             stationmaster,
@@ -75,6 +81,23 @@ fn token(who: &Identity, subject: &str) -> String {
     let to = component("roundhouse").unwrap();
     let token = who.token(&subject.parse().unwrap(), &[&to], SHORT);
     format!("Marshalyard-Token: {token}\r\n")
+}
+
+#[test]
+fn lines_for_logbook_are_signed_as_roundhouse() {
+    let logbook = api(DONE);
+    let more = format!("logbook: {{ url: 'http://{}' }}\n", logbook.address);
+    let mut station = Station::with("", &more);
+    let ci = station.stationmaster.identity(CI);
+    let ci = token(&ci, CI);
+    station.allow(json!({}));
+    let path = "/tenants/shop/functions/f/print";
+    assert_eq!(station.call(path, &ci).status, 200);
+    eventually("lines at logbook", || {
+        !logbook.received.lock().unwrap().is_empty()
+    });
+    let request = logbook.received.lock().unwrap()[0].to_lowercase();
+    assert!(request.contains("marshalyard-token: "), "{request}");
 }
 
 #[test]

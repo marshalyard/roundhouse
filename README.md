@@ -320,6 +320,15 @@ off. A level is only on roundhouse's own lines about a function.
 A value that `env` took with `${NAME}`, or a file that is the whole value, shows as `***` if it has 8 characters or
 more. It is no protection against a function that prints it in another form, such as in base64.
 
+With a logbook, the lines of functions go there too, where those whom a tenant's policies let can search them:
+
+```yaml
+logbook: { url: http://127.0.0.1:8030 }
+```
+
+roundhouse signs what it sends as itself, so logbook needs the same stationmaster. A call never waits for it. While it
+is away, up to 4 MiB of lines wait, and the rest are only on standard error.
+
 ## Plan
 
 1. WebAssembly functions. Working; still to be tested on a Raspberry Pi.

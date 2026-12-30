@@ -9,6 +9,7 @@ use std::time::Duration;
 use telegraph::connection::{Follower, Health, Times};
 use telegraph::guard::{component, Guard};
 use telegraph::identity::{Identity, Key};
+use telegraph::log::{self, Shipper};
 use telegraph::process;
 use telegraph::trace::Tracer;
 use tokio::sync::oneshot;
@@ -173,6 +174,15 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             eprintln!("warning: the single token still lets anyone in who has it");
         }
     }
+    let shipper = match &config.logbook {
+        Some(logbook) => {
+            let shipper = Shipper::start(&logbook.url, "roundhouse", me.clone())
+                .map_err(|error| format!("logbook: {error}"))?;
+            log::send_to(shipper.clone());
+            Some(shipper)
+        }
+        None => None,
+    };
     // Fetching can take long, so it is given up when asked to stop.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let (loaded, mut engine) = tokio::select! {
@@ -250,8 +260,13 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;
-        // After the last spans have ended.
-        tracer.flush().await;
+        // After the last spans have ended and the last lines were written.
+        let lines = async {
+            if let Some(shipper) = &shipper {
+                shipper.flush().await;
+            }
+        };
+        tokio::join!(tracer.flush(), lines);
     };
     end.finish(finish, "cutting off calls that still run").await;
     Ok(())
@@ -272,6 +287,7 @@ async fn reload(
         ("stationmaster", new.stationmaster == first.stationmaster),
         ("tracing", new.tracing == first.tracing),
         ("signalbox", new.signalbox == first.signalbox),
+        ("logbook", new.logbook == first.logbook),
     ] {
         if !same {
             return Err(format!("{field}: a change needs a restart"));

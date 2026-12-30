@@ -7,9 +7,10 @@ use std::time::Duration;
 use http::Uri;
 use serde::Deserialize;
 use telegraph::config::{
-    address, duration, parse, size, Check, SignalboxFile, StationmasterFile, TracingFile,
+    address, duration, parse, size, Check, LogbookFile, SignalboxFile, StationmasterFile,
+    TracingFile,
 };
-pub use telegraph::config::{Errors, Tracing};
+pub use telegraph::config::{Errors, Logbook, Tracing};
 use telegraph::guard::{component, Settings};
 use telegraph::identity::Name;
 use telegraph::tenant::{check_name, key, DEFAULT};
@@ -28,6 +29,8 @@ pub struct Config {
     pub tracing: Option<Tracing>,
     /// Where the functions come from, if not from this file.
     pub signalbox: Option<Signalbox>,
+    /// Where the lines of functions go, besides standard error.
+    pub logbook: Option<Logbook>,
 }
 
 /// The server that says which functions there are, and what of this file holds for them too.
@@ -138,6 +141,7 @@ struct File {
     #[serde(default)]
     tracing: TracingFile,
     signalbox: Option<SignalboxFile>,
+    logbook: Option<LogbookFile>,
 }
 
 #[derive(Deserialize)]
@@ -316,6 +320,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         server.max_memory = server.max_memory.max(largest.unwrap_or(0));
     }
 
+    let logbook = file.logbook.and_then(|raw| check.logbook(raw));
     check.finish(Config {
         server,
         storage,
@@ -323,6 +328,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         stationmaster,
         tracing,
         signalbox,
+        logbook,
     })
 }
 
