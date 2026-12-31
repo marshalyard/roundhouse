@@ -10,8 +10,8 @@ use telegraph::connection::{Follower, Health, Times};
 use telegraph::guard::{component, Guard};
 use telegraph::identity::{Identity, Key};
 use telegraph::log::{self, Shipper};
-use telegraph::process;
 use telegraph::trace::Tracer;
+use telegraph::{info, process, warn};
 use tokio::sync::oneshot;
 
 use roundhouse::config::Config;
@@ -167,13 +167,6 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         None => None,
     };
     let me = guard.as_ref().map(|guard| guard.identity().clone());
-    if let Some(me) = &me {
-        // Before anything is fetched, as that may need the key to be registered.
-        eprintln!("{} has the public key {}", me.name, me.key.public());
-        if config.server.token.is_some() {
-            eprintln!("warning: the single token still lets anyone in who has it");
-        }
-    }
     let shipper = match &config.logbook {
         Some(logbook) => {
             let shipper = Shipper::start(&logbook.url, "roundhouse", me.clone())
@@ -183,6 +176,13 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         }
         None => None,
     };
+    if let Some(me) = &me {
+        // Before anything is fetched, as that may need the key to be registered.
+        info!("{} has the public key {}", me.name, me.key.public());
+        if config.server.token.is_some() {
+            warn!("the single token still lets anyone in who has it");
+        }
+    }
     // Fetching can take long, so it is given up when asked to stop.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
     let (loaded, mut engine) = tokio::select! {
@@ -194,7 +194,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
-    eprintln!("listening on {address}");
+    info!("listening on {address}");
 
     let state = server.state();
     let follower = match (&config.signalbox, &me) {
@@ -242,10 +242,10 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
                     Ok((new, count)) => {
                         engine = new;
                         engine.wasm.tidy();
-                        eprintln!("reloaded the config; {count}");
+                        info!("reloaded the config; {count}");
                     }
                     Err(problem) => {
-                        eprintln!("reload refused, keeping the old config:\n{problem}");
+                        warn!("reload refused, keeping the old config:\n{problem}");
                     }
                 }
             }
@@ -253,7 +253,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             () = end.asked() => break,
         }
     }
-    eprintln!("stopping");
+    info!("stopping");
     if let Some(follower) = follower {
         follower.abort();
     }

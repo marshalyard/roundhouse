@@ -16,10 +16,12 @@ use serde::Deserialize;
 use telegraph::client::{describe, http, Http};
 use telegraph::identity::{Identity, Name, HEADER, SHORT};
 use telegraph::tenant::parts;
+use telegraph::warn;
 use tokio::time::{sleep, timeout};
 
 use crate::config::Storage;
 use crate::kept::{sha256, Kept, Use};
+use crate::runtime::about;
 
 const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
 /// The second was used before the first was agreed on.
@@ -163,7 +165,10 @@ impl Fetcher {
             });
             match there {
                 Some((true, bytes)) => return Ok(bytes),
-                Some(_) => eprintln!("warning: {} is damaged; fetching it", path.display()),
+                Some(_) => {
+                    let about = about(function);
+                    warn!(about: &about, "{} is damaged; fetching it", path.display());
+                }
                 None => {}
             }
         }
@@ -176,7 +181,8 @@ impl Fetcher {
             match (attempt.unwrap_or_else(late), waits.next()) {
                 (Ok(bytes), _) => break bytes,
                 (Err(Problem::Passing(problem)), Some(wait)) => {
-                    eprintln!("warning: function `{function}`: {from}: {problem}; trying again");
+                    let about = about(function);
+                    warn!(about: &about, "function `{function}`: {from}: {problem}; trying again");
                     sleep(*wait).await;
                 }
                 (Err(Problem::Passing(problem) | Problem::Final(problem)), _) => {

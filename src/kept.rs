@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
+use telegraph::warn;
 
 use crate::config::Storage;
 
@@ -72,7 +73,7 @@ impl Kept {
             .and_then(|()| fs::rename(&unfinished, &path));
         if let Err(problem) = written {
             let _ = fs::remove_file(&unfinished);
-            eprintln!("warning: cannot keep {}: {problem}", path.display());
+            warn!("cannot keep {}: {problem}", path.display());
         }
     }
 

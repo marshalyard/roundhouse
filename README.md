@@ -320,7 +320,8 @@ off. A level is only on roundhouse's own lines about a function.
 A value that `env` took with `${NAME}`, or a file that is the whole value, shows as `***` if it has 8 characters or
 more. It is no protection against a function that prints it in another form, such as in base64.
 
-With a logbook, the lines of functions go there too, where those whom a tenant's policies let can search them:
+With a logbook, the lines of functions and roundhouse's own go there too, where those whom a policy lets can search
+them:
 
 ```yaml
 logbook: { url: http://127.0.0.1:8030 }

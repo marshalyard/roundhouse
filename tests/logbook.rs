@@ -50,6 +50,11 @@ fn what_a_function_prints_goes_to_logbook() {
     let line = ("roundhouse:default:function/f".into(), "to stdout".into());
     let received = received(&logbook);
     assert!(received.contains(&line), "{received:?}");
+    // What roundhouse says itself, too.
+    let own = |(about, text): &(String, String)| {
+        about == "stationmaster::component/roundhouse" && text.starts_with("listening on ")
+    };
+    assert!(received.iter().any(own), "{received:?}");
     let request = logbook.received.lock().unwrap()[0].to_lowercase();
     assert!(request.starts_with("post /v1/logs "), "{request}");
 }
