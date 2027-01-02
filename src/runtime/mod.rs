@@ -1,5 +1,6 @@
 //! What every runtime has to do, whatever it runs.
 
+pub mod answer;
 pub mod container;
 pub mod output;
 pub mod pool;
@@ -21,6 +22,7 @@ use telegraph::trace::{Active, Context, Kind, Tracer};
 
 use crate::config::Source;
 use crate::registry::Fetcher;
+use answer::Sink;
 use container::Containers;
 use wasm::Wasm;
 
@@ -42,12 +44,14 @@ pub trait Runtime: Send + Sync {
 /// A function that is ready to be called.
 pub trait Function: Send + Sync {
     /// Makes one call, recording in `usage` what it takes. Dropping the task stops the work if the
-    /// runtime can, and otherwise only the wait for the answer.
+    /// runtime can, and otherwise only the wait for the answer. With `to`, the answer goes there as it
+    /// comes, if it has a body, and what is returned at the end is only its head.
     fn call(
         &self,
         request: Request<Bytes>,
         ids: Arc<Ids>,
         usage: Arc<Usage>,
+        to: Option<Arc<Sink>>,
     ) -> Task<'_, Result<Response<Bytes>, CallError>>;
 
     /// What it has running, if that stays from one call to the next.

@@ -1,13 +1,62 @@
 //! A function that does as it is told by the path, well or badly.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use std::task::{Context, Poll};
+
 use serde_json::json;
+use wstd::http::body::{Bytes, Frame, HttpBody};
 use wstd::http::{Body, Client, Error, Request, Response, StatusCode};
 use wstd::time::Duration;
 
 static CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// An answer in pieces, half a second apart: `one`, `two`, `three`.
+struct Pieces {
+    sent: usize,
+    /// What happens in place of the third.
+    then: &'static str,
+    pause: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl HttpBody for Pieces {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        if self.sent > 0 {
+            let pause = self.pause.get_or_insert_with(|| {
+                Box::pin(async {
+                    wstd::task::sleep(Duration::from_millis(500)).await;
+                })
+            });
+            if pause.as_mut().poll(context).is_pending() {
+                return Poll::Pending;
+            }
+            self.pause = None;
+        }
+        self.sent += 1;
+        let piece = match (self.sent, self.then) {
+            (1, _) => "one\n".into(),
+            (2, _) => "two\n".into(),
+            (_, "crash") => panic!("on purpose"),
+            (_, "go on") => "x".repeat(50_000),
+            (3, _) => "three\n".into(),
+            _ => return Poll::Ready(None),
+        };
+        if self.sent > 3 {
+            // Without a pause.
+            self.pause = Some(Box::pin(async {}));
+        }
+        Poll::Ready(Some(Ok(Frame::data(piece.into()))))
+    }
+}
 
 #[wstd::http_server]
 async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
@@ -46,6 +95,27 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, Error> {
         "/wait-long" => {
             wstd::task::sleep(Duration::from_secs(4)).await;
             "waited".to_string()
+        }
+        "/pieces" | "/pieces-crash" | "/pieces-forever" | "/pieces-none" => {
+            let then = match path.as_str() {
+                "/pieces-crash" => "crash",
+                "/pieces-forever" => "go on",
+                _ => "end",
+            };
+            let pieces = Pieces {
+                sent: 0,
+                then,
+                pause: None,
+            };
+            let status = match path.as_str() {
+                "/pieces-none" => StatusCode::NO_CONTENT,
+                _ => StatusCode::OK,
+            };
+            return Ok(Response::builder()
+                .status(status)
+                .header("roundhouse-refused", "busy")
+                .header("content-type", "text/event-stream")
+                .body(Body::from_http_body(pieces))?);
         }
         "/fail" => {
             let failed = Response::builder().status(StatusCode::BAD_GATEWAY);

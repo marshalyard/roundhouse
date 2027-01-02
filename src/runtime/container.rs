@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header::{CONNECTION, EXPECT};
 use http::{HeaderValue, Request, Response, StatusCode, Version};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError};
 use serde_json::{json, Value};
 use telegraph::client::{describe, once};
 use telegraph::log::Level;
@@ -24,6 +24,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
+use super::answer::{read, Sink};
 use super::output::Log;
 use super::pool::{self, Entered, Given, Pool};
 use super::{about, CallError, Function, Ids, Instances, Limits, Runtime, Spec, Task, Usage};
@@ -670,11 +671,12 @@ impl Shared {
         instance: &Instance,
         stream: UnixStream,
         request: Request<Bytes>,
+        to: Option<&Sink>,
     ) -> Result<Response<Bytes>, CallError> {
         let answered = async {
             tokio::select! {
                 biased;
-                answer = answer(stream, request, self.limits.response) => match answer {
+                answer = answer(stream, request, self.limits.response, to) => match answer {
                     // If the instance ended, that says more than that the connection closed.
                     Err(CallError::Crashed(problem)) => {
                         let reason = timeout(REASON, instance.over()).await;
@@ -703,6 +705,7 @@ impl Function for ContainerFunction {
         request: Request<Bytes>,
         _: Arc<Ids>,
         usage: Arc<Usage>,
+        to: Option<Arc<Sink>>,
     ) -> Task<'_, Result<Response<Bytes>, CallError>> {
         Box::pin(async move {
             usage.waits();
@@ -712,7 +715,8 @@ impl Function for ContainerFunction {
             let shared = self.0.clone();
             let answer = tokio::spawn(async move {
                 // The place is free when this ends.
-                shared.exchange(&place.instance, stream, request).await
+                let to = to.as_deref();
+                shared.exchange(&place.instance, stream, request, to).await
             });
             let failed = |problem: tokio::task::JoinError| CallError::Crashed(problem.to_string());
             answer.await.map_err(failed)?
@@ -745,6 +749,7 @@ async fn answer(
     stream: UnixStream,
     request: Request<Bytes>,
     most: usize,
+    to: Option<&Sink>,
 ) -> Result<Response<Bytes>, CallError> {
     let (mut head, body) = request.into_parts();
     head.version = Version::HTTP_11;
@@ -767,8 +772,8 @@ async fn answer(
     head.version = Version::HTTP_11;
     head.extensions.clear();
     remove_hops(&mut head.headers);
-    match Limited::new(body, most).collect().await {
-        Ok(body) => Ok(Response::from_parts(head, body.to_bytes())),
+    match read(Response::from_parts(head, body), most, to).await {
+        Ok(answer) => Ok(answer),
         Err(problem) if problem.is::<LengthLimitError>() => Err(CallError::ResponseTooLarge),
         Err(problem) => {
             let problem = describe(&*problem);

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError};
 use telegraph::outside::Origin;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{
@@ -25,6 +25,7 @@ use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
+use super::answer::{self, Sink};
 use super::output::Log;
 use super::{about, CallError, Function, Ids, Limits, Runtime, Spec, Task, Usage};
 use crate::config::{Code, Source, Storage};
@@ -200,13 +201,17 @@ impl Function for WasmFunction {
         request: Request<Bytes>,
         ids: Arc<Ids>,
         usage: Arc<Usage>,
+        to: Option<Arc<Sink>>,
     ) -> Task<'_, Result<Response<Bytes>, CallError>> {
         Box::pin(async move {
             // Stops a function that waits. One that is busy gives way at every turn, and so is
             // stopped here too.
-            tokio::time::timeout(self.limits.time, self.run(request, ids, usage))
-                .await
-                .unwrap_or(Err(CallError::TimedOut))
+            tokio::time::timeout(
+                self.limits.time,
+                self.run(request, ids, usage, to.as_deref()),
+            )
+            .await
+            .unwrap_or(Err(CallError::TimedOut))
         })
     }
 }
@@ -244,6 +249,7 @@ impl WasmFunction {
         request: Request<Bytes>,
         ids: Arc<Ids>,
         usage: Arc<Usage>,
+        to: Option<&Sink>,
     ) -> Result<Response<Bytes>, CallError> {
         let crashed = |error: wasmtime::Error| CallError::Crashed(error.root_cause().to_string());
         let mut store = self.store(Some(ids), usage);
@@ -273,9 +279,8 @@ impl WasmFunction {
                 }
                 Err(_) => return Err(CallError::Crashed("it did not answer".into())),
             };
-            let (head, body) = response.into_parts();
-            match Limited::new(body, self.limits.response).collect().await {
-                Ok(body) => Ok(Response::from_parts(head, body.to_bytes())),
+            match answer::read(response, self.limits.response, to).await {
+                Ok(response) => Ok(response),
                 Err(problem) if problem.is::<LengthLimitError>() => {
                     Err(CallError::ResponseTooLarge)
                 }
