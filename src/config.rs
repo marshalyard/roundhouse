@@ -111,6 +111,8 @@ pub struct Container {
     pub start_timeout: Duration,
     /// How many calls wait at once.
     pub max_waiting: u32,
+    /// How many are kept although nobody calls, as long as there is room.
+    pub min_instances: u32,
     /// How long an instance goes on without a call.
     pub idle_after: Duration,
     /// The most instances, from `concurrency` and `per_instance`.
@@ -236,6 +238,7 @@ struct ContainerFile {
     per_instance: Option<u32>,
     start_timeout: Option<String>,
     max_waiting: Option<u32>,
+    min_instances: Option<u32>,
     idle_after: Option<String>,
     #[serde(default)]
     command: Vec<String>,
@@ -665,6 +668,7 @@ fn container(check: &mut Check, at: &str, raw: ContainerFile, concurrency: u32) 
         idle_after,
         instances: concurrency.div_ceil(per_instance.max(1)),
         max_waiting: raw.max_waiting.unwrap_or(32),
+        min_instances: raw.min_instances.unwrap_or(0),
         command: raw.command,
     };
     // The first call always waits, as nothing runs before it.
@@ -676,6 +680,12 @@ fn container(check: &mut Check, at: &str, raw: ContainerFile, concurrency: u32) 
         if value == 0 {
             check.fail(&format!("{at}.container.{name}"), "must be at least 1");
         }
+    }
+    if container.min_instances > container.instances {
+        let most = container.instances;
+        let problem =
+            format!("must be at most {most}, which is `concurrency` divided by `per_instance`");
+        check.fail(&format!("{at}.container.min_instances"), &problem);
     }
     container
 }

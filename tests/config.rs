@@ -367,6 +367,7 @@ fn a_container_needs_only_its_image() {
     assert_eq!(settings.per_instance, 1);
     assert_eq!(settings.start_timeout, Duration::from_secs(10));
     assert_eq!(settings.max_waiting, 32);
+    assert_eq!(settings.min_instances, 0);
     assert_eq!(settings.idle_after, Duration::from_secs(300));
     assert_eq!(settings.instances, 4);
     assert!(settings.command.is_empty());
@@ -404,6 +405,10 @@ fn a_container_that_cannot_be_is_refused() {
             "container.start_timeout",
         ),
         (", container: { max_waiting: 0 }", "container.max_waiting"),
+        (
+            ", concurrency: 4, container: { per_instance: 2, min_instances: 3 }",
+            "container.min_instances",
+        ),
         (", container: { idle_after: 0s }", "container.idle_after"),
         (", container: { user: root }", "user"),
         (", container: { volumes: [/data] }", "volumes"),

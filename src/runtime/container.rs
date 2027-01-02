@@ -44,6 +44,8 @@ const AGAIN: Duration = Duration::from_secs(1);
 const LONGEST_REST: u64 = 60;
 /// When to come back if turntable is not there.
 const AWAY: Duration = Duration::from_secs(5);
+/// Before another is started only to be warm, after there was no room for one.
+const WARM_AGAIN: Duration = Duration::from_secs(60);
 const SECOND: Duration = Duration::from_secs(1);
 /// So that a call hears why an instance was not ready, which is known at the last moment.
 const GRACE: Duration = Duration::from_millis(500);
@@ -118,9 +120,11 @@ impl Runtime for Containers {
                         per_instance: settings.per_instance,
                         instances: settings.instances,
                         waiting: settings.max_waiting,
+                        warm: settings.min_instances,
                     }),
                     failures: 0,
                     rest: None,
+                    cold: None,
                     closed: false,
                     started: 0,
                     failed: 0,
@@ -139,6 +143,7 @@ impl Runtime for Containers {
                     Err(problem) => return Err(format!("{from}: {problem}")),
                 }
                 self.neighbours.add(&shared);
+                shared.grow();
                 let idle = Shared::rest(Arc::downgrade(&shared), settings.idle_after);
                 tokio::spawn(idle);
             }
@@ -187,6 +192,8 @@ struct Inside {
     failures: u32,
     /// None is started before this, and why.
     rest: Option<(Instant, String)>,
+    /// None is started before this only to be warm.
+    cold: Option<Instant>,
     /// The function is gone, and needs no more instances.
     closed: bool,
     started: u64,
@@ -230,17 +237,22 @@ impl Neighbours {
         all.push(Arc::downgrade(one));
     }
 
-    /// Stops the instance that has been idle for the longest, and says whether there was one.
+    /// Stops the instance that has been idle for the longest, one that is to stay warm last, and says whether there was one.
     async fn make_room(&self) -> bool {
         let all: Vec<_> = self.all().iter().filter_map(Weak::upgrade).collect();
         let idle = all.iter().filter_map(|one| {
-            let since = one.inside().pool.idle_since()?;
-            Some((since, one))
+            let idle = one.inside().pool.idle_since()?;
+            Some((idle, one))
         });
-        let Some((since, one)) = idle.min_by_key(|(since, _)| *since) else {
+        let Some(((_, since), one)) = idle.min_by_key(|(idle, _)| *idle) else {
             return false;
         };
-        let gone = one.inside().pool.idle(since);
+        let gone = {
+            let mut inside = one.inside();
+            // Or it could take the room again before the other does.
+            inside.cold = Some(Instant::now() + WARM_AGAIN);
+            inside.pool.idle(since, false)
+        };
         let_go(&gone);
         for instance in &gone {
             instance.stop().await;
@@ -385,7 +397,8 @@ impl Shared {
             refuse(waiting, &problem);
             return;
         }
-        let missing = inside.pool.missing();
+        let warm = inside.cold.is_none_or(|until| until <= Instant::now());
+        let missing = inside.pool.missing(warm);
         drop(inside);
         for _ in 0..missing {
             tokio::spawn(self.clone().start_one());
@@ -422,13 +435,25 @@ impl Shared {
                     }
                 }
             }
-            Err(problem) => problem,
+            Err(Some(problem)) => problem,
+            Err(None) => {
+                let mut inside = self.inside();
+                inside.cold = Some(Instant::now() + WARM_AGAIN);
+                inside.pool.cancelled();
+                drop(inside);
+                // A call may have come since.
+                self.grow();
+                return;
+            }
         };
         let mut inside = self.inside();
         inside.failed += 1;
         let (problem, own) = match problem {
             // It is worth trying as soon as turntable is there.
-            Problem::Away(problem) => (CallError::NotStarted(problem, AWAY), false),
+            Problem::Away(problem) => {
+                inside.cold = Some(Instant::now() + AWAY);
+                (CallError::NotStarted(problem, AWAY), false)
+            }
             Problem::Refused(_, problem) => (inside.rests(problem), true),
         };
         let waiting = inside.pool.failed();
@@ -546,13 +571,13 @@ impl Shared {
                 return;
             };
             if let Some(then) = Instant::now().checked_sub(after) {
-                let gone = shared.inside().pool.idle(then);
+                let gone = shared.inside().pool.idle(then, true);
                 let_go(&gone);
             }
             for instance in shared.inside().pool.all() {
                 instance.kept.count();
             }
-            // Some may be missing since a start failed.
+            // Some may be missing since a start failed, or one that is to stay warm ended.
             shared.grow();
         }
     }
@@ -568,7 +593,8 @@ impl Shared {
         self.turntable.fetch(wanted).await
     }
 
-    async fn start(&self) -> Result<Started, Problem> {
+    /// Starts one. Fails with `None` if there is no room and no call that waits for it.
+    async fn start(&self) -> Result<Started, Option<Problem>> {
         let (tenant, function) = parts(&self.name);
         let mut wanted = json!({
             "tenant": tenant, "function": function, "image": self.digest,
@@ -588,12 +614,15 @@ impl Shared {
                 }
                 // An idle instance costs its function a slower call later. Without room, this one fails.
                 Err(Problem::Refused(StatusCode::TOO_MANY_REQUESTS, problem)) => {
+                    if !self.inside().pool.waits() {
+                        return Err(None);
+                    }
                     if !self.neighbours.make_room().await {
                         let status = StatusCode::TOO_MANY_REQUESTS;
-                        return Err(Problem::Refused(status, problem));
+                        return Err(Some(Problem::Refused(status, problem)));
                     }
                 }
-                started => return started,
+                started => return started.map_err(Some),
             }
         }
     }

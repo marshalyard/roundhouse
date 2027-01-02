@@ -176,6 +176,7 @@ functions:
       start_timeout: 10s        # how long a call waits for it
       max_waiting: 32           # calls that wait at once; more get 429
       idle_after: 5m            # then an instance is stopped
+      min_instances: 1          # kept although nobody calls; 0 unless set
       command: [serve]          # in place of the image's own
 ```
 
@@ -188,6 +189,9 @@ taken.
   application can do several things at once.
 - **One that had no call for `idle_after` is stopped.** When nobody calls, nothing runs, and the next call waits for a
   start again. A longer time means fewer slow calls and more memory in use.
+- **`min_instances` keeps some always warm,** so that the first call does not wait either. They cost their memory all the
+  time, and `yard usage` shows it. It is a wish and not a promise: if there is no room, they give way to calls of other
+  functions, and are tried again after a minute.
 - **If turntable has no room,** the instance of any function that has been idle for the longest is stopped for the new
   one. One with calls never is.
 - **`max_concurrency` counts calls that wait too,** of all functions together. With containers, raise it from 16.

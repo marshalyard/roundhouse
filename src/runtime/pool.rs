@@ -24,6 +24,8 @@ pub struct Limits {
     pub per_instance: u32,
     pub instances: u32,
     pub waiting: u32,
+    /// Instances that are kept without calls.
+    pub warm: u32,
 }
 
 struct Member<I> {
@@ -83,13 +85,19 @@ impl<I: Clone, W> Pool<I, W> {
         Entered::Waits(number)
     }
 
-    /// How many instances to start now. They count as starting from here on, until [`Pool::ready`] or
+    /// Whether a call waits.
+    pub fn waits(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// How many instances to start now, also those to keep `warm` if that is asked. They count as starting from here on, until [`Pool::ready`] or
     /// [`Pool::failed`] is called for each.
-    pub fn missing(&mut self) -> u32 {
+    pub fn missing(&mut self, warm: bool) -> u32 {
         let calls: u32 = self.members.iter().map(|one| one.calls).sum();
         let calls = calls as usize + self.waiting.len();
         let wanted = calls.div_ceil(self.limits.per_instance as usize);
-        let wanted = wanted.min(self.limits.instances as usize);
+        let least = if warm { self.limits.warm as usize } else { 0 };
+        let wanted = wanted.max(least).min(self.limits.instances as usize);
         let missing = wanted.saturating_sub(self.members.len() + self.starting as usize);
         let missing = u32::try_from(missing).unwrap_or(u32::MAX);
         self.starting += missing;
@@ -107,6 +115,11 @@ impl<I: Clone, W> Pool<I, W> {
             since: now,
         });
         self.give()
+    }
+
+    /// Notes that one is not started after all, and another may be.
+    pub fn cancelled(&mut self) {
+        self.starting = self.starting.saturating_sub(1);
     }
 
     /// Notes that one did not start. If no other can take them, this gives those who wait.
@@ -157,9 +170,16 @@ impl<I: Clone, W> Pool<I, W> {
         gone.map(|one| one.instance).collect()
     }
 
-    /// Lets those go that have had no call since `then`.
-    pub fn idle(&mut self, then: Instant) -> Vec<I> {
-        let idle = |one: &mut Member<I>| one.calls == 0 && one.since <= then;
+    /// Lets those go that have had no call since `then`, but for the last ones if some are to be kept
+    /// `warm`.
+    pub fn idle(&mut self, then: Instant, warm: bool) -> Vec<I> {
+        let least = if warm { self.limits.warm as usize } else { 0 };
+        let mut spare = self.members.len().saturating_sub(least);
+        let idle = |one: &mut Member<I>| {
+            let goes = one.calls == 0 && one.since <= then && spare > 0;
+            spare -= usize::from(goes);
+            goes
+        };
         let gone = self.members.extract_if(.., idle);
         gone.map(|one| one.instance).collect()
     }
@@ -169,10 +189,12 @@ impl<I: Clone, W> Pool<I, W> {
         self.members.iter().map(|one| &one.instance)
     }
 
-    /// Since when the one has been idle that has been for the longest.
-    pub fn idle_since(&self) -> Option<Instant> {
+    /// Since when the one has been idle that has been for the longest, and before it whether it is one
+    /// to keep warm.
+    pub fn idle_since(&self) -> Option<(bool, Instant)> {
+        let is_warm = self.members.len() <= self.limits.warm as usize;
         let idle = self.members.iter().filter(|one| one.calls == 0);
-        idle.map(|one| one.since).min()
+        idle.map(|one| (is_warm, one.since)).min()
     }
 
     /// How many instances there are that are starting, have calls and have none, and how many calls wait.
@@ -196,6 +218,7 @@ mod tests {
         per_instance: 2,
         instances: 3,
         waiting: 4,
+        warm: 0,
     };
 
     fn here(entered: &Entered<u32>) -> Option<u32> {
@@ -208,17 +231,17 @@ mod tests {
     #[test]
     fn no_more_are_started_than_the_calls_need() {
         let mut pool = Pool::<u32, u32>::new(LIMITS);
-        assert_eq!(pool.missing(), 0);
+        assert_eq!(pool.missing(false), 0);
         for (call, missing) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
             assert!(matches!(pool.enter(call), Entered::Waits(_)));
-            assert_eq!(pool.missing(), missing, "{call}");
+            assert_eq!(pool.missing(false), missing, "{call}");
         }
         assert!(matches!(pool.enter(5), Entered::Full));
         let given = pool.ready(7, Instant::now());
         assert_eq!(given.iter().map(|one| one.0).collect::<Vec<_>>(), [1, 2]);
         // The other still comes, and nobody is given up.
         assert!(pool.failed().is_empty());
-        assert_eq!(pool.missing(), 1);
+        assert_eq!(pool.missing(false), 1);
     }
 
     #[test]
@@ -231,7 +254,10 @@ mod tests {
         assert_eq!(here(&pool.enter(())), Some(first));
         assert_ne!(here(&pool.enter(())), Some(first));
         let later = now + Duration::from_secs(9);
-        assert!(pool.idle(later).is_empty(), "one with calls was let go");
+        assert!(
+            pool.idle(later, true).is_empty(),
+            "one with calls was let go"
+        );
     }
 
     /// Small and always the same, so that a failure can be repeated.
@@ -251,10 +277,12 @@ mod tests {
         let began = Instant::now();
         for seed in 1..=2000 {
             let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
+            let instances = 1 + u32::try_from(dice.roll(4)).unwrap();
             let limits = Limits {
                 per_instance: 1 + u32::try_from(dice.roll(3)).unwrap(),
-                instances: 1 + u32::try_from(dice.roll(4)).unwrap(),
+                instances,
                 waiting: 1 + u32::try_from(dice.roll(5)).unwrap(),
+                warm: u32::try_from(dice.roll(3)).unwrap().min(instances),
             };
             let mut pool = Pool::<u32, u32>::new(limits);
             let (mut now, mut next, mut starting) = (began, 0, 0);
@@ -266,7 +294,7 @@ mod tests {
                 now += Duration::from_millis(10);
                 next += 1;
                 let mut given = Vec::new();
-                match dice.roll(8) {
+                match dice.roll(9) {
                     0..=2 => match pool.enter(next) {
                         Entered::Here(member, instance) => running.push((member, instance)),
                         Entered::Waits(number) => {
@@ -291,10 +319,15 @@ mod tests {
                         }
                     }
                     6 => {
-                        for gone in pool.idle(now - Duration::from_millis(50)) {
+                        let warm = dice.roll(2) == 0;
+                        let gone = pool.idle(now - Duration::from_millis(50), warm);
+                        let any = !gone.is_empty();
+                        for gone in gone {
                             assert!(there.remove(&gone));
                             assert!(running.iter().all(|one| one.1 != gone), "it has calls");
                         }
+                        let kept = there.len() >= limits.warm as usize;
+                        assert!(kept || !warm || !any, "a warm one was let go");
                         if let Some(call) = waiting.keys().next().copied() {
                             pool.forget(waiting.remove(&call).unwrap());
                         }
@@ -304,6 +337,10 @@ mod tests {
                         assert_eq!(pool.retire(|instance| *instance == one), [one]);
                         there.remove(&one);
                     }
+                    8 if starting > 0 => {
+                        starting -= 1;
+                        pool.cancelled();
+                    }
                     _ => {}
                 }
                 for (call, member, instance) in given {
@@ -311,10 +348,12 @@ mod tests {
                     waiting.remove(&call);
                     running.push((member, instance));
                 }
-                starting += pool.missing();
+                let warm = dice.roll(2) == 0;
+                starting += pool.missing(warm);
                 let at = format!("seed {seed}, step {step}");
                 let all = there.len() + starting as usize;
                 assert!(all <= limits.instances as usize, "{at}");
+                assert!(!warm || all >= limits.warm as usize, "{at}");
                 for instance in &there {
                     let calls = running.iter().filter(|one| one.1 == *instance).count();
                     assert!(calls <= limits.per_instance as usize, "{at}");

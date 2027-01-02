@@ -486,6 +486,65 @@ fn an_idle_one_makes_room_for_another_function() {
 }
 
 #[test]
+fn one_that_is_always_warm_is_there_before_the_first_call() {
+    let test = Test::new(hello);
+    let roundhouse = test.run(", container: { min_instances: 1, idle_after: 300ms }");
+    eventually("it is there", || test.yard.there() == 1);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!((test.yard.started(), test.yard.there()), (1, 1));
+    // More come and go as ever.
+    let open: Vec<_> = (0..3).map(|_| roundhouse.open(&get(CALL))).collect();
+    for call in open {
+        assert_eq!(read(call).status, 200);
+    }
+    eventually("one is left", || test.yard.there() == 1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(test.yard.there(), 1);
+    // One that ends is replaced, without a call.
+    let before = test.yard.started();
+    for number in 0..before {
+        test.yard
+            .end(number, json!({"code": 1, "out_of_memory": false}));
+    }
+    eventually("another", || test.yard.started() == before + 1);
+}
+
+/// Otherwise one tenant could keep the room of all.
+#[test]
+fn one_that_is_always_warm_gives_way_to_a_call() {
+    let test = Test::new(hello);
+    test.yard.room.store(1, Ordering::SeqCst);
+    let reference = test.registry.reference(&test.digest);
+    let yaml = test.config(", container: { min_instances: 1, idle_after: 1s }")
+        + &format!("  g: {{ runtime: container, component: '{reference}' }}\n");
+    let roundhouse = Roundhouse::run(&yaml);
+    eventually("it is there", || test.yard.there() == 1);
+    assert_eq!(roundhouse.get("/functions/g").status, 200);
+    assert_eq!(test.yard.started(), 2);
+    // It does not push the other out in turn, unless it is called.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(test.yard.started(), 2);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!((test.yard.started(), test.yard.there()), (3, 1));
+}
+
+#[test]
+fn without_room_nobody_is_stopped_to_keep_one_warm() {
+    let test = Test::new(hello);
+    test.yard.room.store(0, Ordering::SeqCst);
+    let roundhouse = test.run(", container: { min_instances: 1, idle_after: 500ms }");
+    let asked = || by(&test.yard.requests(), "POST /v1/instances").len();
+    eventually("it is tried", || asked() == 1);
+    std::thread::sleep(Duration::from_millis(600));
+    let requests = test.yard.requests();
+    let tries = by(&requests, "POST /v1/instances");
+    assert_eq!(tries["POST /v1/instances"], 1, "again and again");
+    // That it could not be is no reason to refuse a call.
+    test.yard.room.store(1, Ordering::SeqCst);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+}
+
+#[test]
 fn a_caller_who_leaves_does_not_free_the_instance() {
     let test = Test::new(|_, _, to| {
         std::thread::sleep(Duration::from_millis(800));
