@@ -296,6 +296,21 @@ fn one_that_ends_at_once_is_not_waited_for() {
 }
 
 #[test]
+fn one_that_was_killed_without_a_reason_may_have_had_too_little_memory() {
+    let test = Test::new(hello);
+    test.yard.listens.store(false, Ordering::SeqCst);
+    let roundhouse = test.run("");
+    let call = roundhouse.open(&get(CALL));
+    eventually("it starts", || test.yard.started() == 1);
+    test.yard
+        .end(0, json!({"code": 137, "out_of_memory": null}));
+    not_started(&read(call));
+    eventually("it is logged", || {
+        roundhouse.says("it ended with code 137: killed, perhaps because it was out of memory")
+    });
+}
+
+#[test]
 fn what_turntable_refuses_is_said() {
     let test = Test::new(hello);
     let roundhouse = test.run("");
@@ -494,7 +509,12 @@ fn a_caller_who_leaves_does_not_free_the_instance() {
     });
     drop(call);
     let began = Instant::now();
-    assert_eq!(roundhouse.get(CALL).status, 200);
+    // Until roundhouse has noticed that the caller left, there is no room for another.
+    eventually("the next one is called", || {
+        let status = roundhouse.get(CALL).status;
+        assert!([200, 429].contains(&status), "{status}");
+        status == 200
+    });
     assert!(
         began.elapsed() > Duration::from_millis(1100),
         "both at once"

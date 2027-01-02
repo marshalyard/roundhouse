@@ -466,6 +466,8 @@ pub fn ending(ended: &Value) -> String {
         return "it was out of memory".into();
     }
     match ended["code"].as_i64() {
+        // The engine does not always notice why.
+        Some(137) => "it ended with code 137: killed, perhaps because it was out of memory".into(),
         Some(127) => "it ended with code 127; is its command in the image?".into(),
         Some(code) => format!("it ended with code {code}"),
         None => "it was stopped".into(),
