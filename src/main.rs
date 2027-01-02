@@ -17,10 +17,12 @@ use tokio::sync::oneshot;
 use roundhouse::config::Config;
 use roundhouse::kept::make_dir;
 use roundhouse::registry::Fetcher;
+use roundhouse::runtime::container::Containers;
 use roundhouse::runtime::wasm::{Room, Wasm};
-use roundhouse::runtime::Runtime;
-use roundhouse::server::{readiness, Hosted, Loaded, Server, State};
+use roundhouse::runtime::{Runtime, Runtimes};
+use roundhouse::server::{Hosted, Loaded, Ready, Server, State};
 use roundhouse::signalbox::Told;
+use roundhouse::turntable::Turntable;
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
 
@@ -63,17 +65,19 @@ fn load(path: &str) -> Result<Config, String> {
 
 /// What runs functions, and what about it cannot change.
 struct Engine {
-    wasm: Arc<Wasm>,
+    runtimes: Arc<Runtimes>,
     room: Room,
     ttl: Duration,
 }
 
 /// Loads the functions of `config`, keeping what is fetched and compiled only if `keep` is set. `me` signs
-/// for them where a registry wants that. With `before`, only those that differ from it are loaded.
+/// for them where a registry wants that, and `turntable` runs containers. With `before`, only those that
+/// differ from it are loaded.
 async fn prepare(
     config: &Config,
     keep: bool,
     me: Option<Identity>,
+    turntable: Option<&Arc<Turntable>>,
     before: Option<(&Loaded, &Arc<Engine>)>,
 ) -> Result<(Loaded, Arc<Engine>), String> {
     let room = Room {
@@ -86,15 +90,25 @@ async fn prepare(
         engine.clone()
     } else {
         let storage = keep.then_some(&config.storage);
-        let wasm = Wasm::new(room, storage, Fetcher::new(storage, me)?)?;
-        let wasm = Arc::new(wasm);
-        Arc::new(Engine { wasm, room, ttl })
+        let fetcher = Arc::new(Fetcher::new(storage, me)?);
+        let containers =
+            turntable.map(|turntable| Containers::new(turntable.clone(), fetcher.clone(), !keep));
+        let runtimes = Arc::new(Runtimes {
+            wasm: Wasm::new(room, storage, fetcher.clone())?,
+            containers,
+            fetcher,
+        });
+        Arc::new(Engine {
+            runtimes,
+            room,
+            ttl,
+        })
     };
     let mut functions = BTreeMap::new();
     for (name, function) in &config.functions {
         let old = before.and_then(|(loaded, _)| loaded.functions.get(name));
         let response = config.server.max_response_size;
-        let hosted = Hosted::load(&*engine.wasm, name, function, response, old).await;
+        let hosted = Hosted::load(&*engine.runtimes, name, function, response, old).await;
         let hosted = hosted.map_err(|problem| format!("function `{name}`: {problem}"))?;
         functions.insert(name.clone(), hosted);
     }
@@ -111,7 +125,9 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn check(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let (loaded, _) = runtime()?.block_on(prepare(&config, false, known(&config)?, None))?;
+    let turntable = config.turntable.clone().map(Turntable::new);
+    let prepared = prepare(&config, false, known(&config)?, turntable.as_ref(), None);
+    let (loaded, _) = runtime()?.block_on(prepared)?;
     let count = loaded.functions.len();
     println!("ok: {count} function{}", if count == 1 { "" } else { "s" });
     Ok(())
@@ -139,8 +155,9 @@ fn run(path: &str) -> Result<(), String> {
     result
 }
 
-fn health() -> Health {
-    let reason = readiness().err();
+/// How it is, as signalbox is told.
+fn health(ready: &Ready) -> Health {
+    let reason = ready().err();
     Health {
         ready: reason.is_none(),
         reason: reason.unwrap_or_default(),
@@ -185,12 +202,30 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     }
     // Fetching can take long, so it is given up when asked to stop.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
+    let turntable = config.turntable.clone().map(Turntable::new);
+    let prepared = async {
+        if let Some(turntable) = &turntable {
+            turntable.look().await;
+            // Also while images are fetched, which can take longer than turntable waits for us.
+            tokio::spawn(turntable.clone().follow());
+        }
+        prepare(&config, true, me.clone(), turntable.as_ref(), None).await
+    };
     let (loaded, mut engine) = tokio::select! {
-        prepared = prepare(&config, true, me.clone(), None) => prepared?,
+        prepared = prepared => prepared?,
         () = end.asked() => return Ok(()),
     };
-    engine.wasm.tidy();
-    let server = Server::bind(loaded, tracer.clone(), guard)
+    engine.runtimes.tidy();
+    let ready: Ready = {
+        let turntable = turntable.clone();
+        Arc::new(
+            move || match turntable.as_ref().and_then(|one| one.trouble()) {
+                Some(problem) => Err(format!("no function can run in a container: {problem}")),
+                None => Ok(()),
+            },
+        )
+    };
+    let server = Server::bind(loaded, tracer.clone(), guard, ready.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
@@ -204,7 +239,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
                 signalbox.clone(),
                 &config.server,
                 state.clone(),
-                engine.wasm.clone(),
+                engine.runtimes.clone(),
                 starting.clone(),
             );
             let told_by = signalbox
@@ -220,7 +255,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             let follower = opened.map_err(|error| format!("{}: {error}", copy.display()))?;
             starting.store(false, Ordering::Relaxed);
             // signalbox is told how this is and what was used, with each report.
-            Some(follower.telling(health, state.metrics.totals()))
+            Some(follower.telling(move || health(&ready), state.metrics.totals()))
         }
         _ => None,
     };
@@ -234,14 +269,14 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
         tokio::select! {
             () = hang_up.asked() => {
                 let outcome = tokio::select! {
-                    outcome = reload(path, &config, &state, me.clone(), &engine) => outcome,
+                    outcome = reload(path, &config, &state, me.clone(), turntable.as_ref(), &engine) => outcome,
                     () = end.asked() => break,
                 };
                 state.metrics.reloaded(outcome.is_ok());
                 match outcome {
                     Ok((new, count)) => {
                         engine = new;
-                        engine.wasm.tidy();
+                        engine.runtimes.tidy();
                         info!("reloaded the config; {count}");
                     }
                     Err(problem) => {
@@ -249,7 +284,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
                     }
                 }
             }
-            _ = tidy.tick() => engine.wasm.tidy(),
+            _ = tidy.tick() => engine.runtimes.tidy(),
             () = end.asked() => break,
         }
     }
@@ -260,6 +295,9 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     let _ = stop.send(());
     let finish = async {
         let _ = server.await;
+        if let Some(turntable) = &turntable {
+            turntable.close().await;
+        }
         // After the last spans have ended and the last lines were written.
         let lines = async {
             if let Some(shipper) = &shipper {
@@ -278,6 +316,7 @@ async fn reload(
     first: &Config,
     state: &State,
     me: Option<Identity>,
+    turntable: Option<&Arc<Turntable>>,
     engine: &Arc<Engine>,
 ) -> Result<(Arc<Engine>, String), String> {
     let new = load(path)?;
@@ -288,6 +327,7 @@ async fn reload(
         ("tracing", new.tracing == first.tracing),
         ("signalbox", new.signalbox == first.signalbox),
         ("logbook", new.logbook == first.logbook),
+        ("turntable", new.turntable == first.turntable),
     ] {
         if !same {
             return Err(format!("{field}: a change needs a restart"));
@@ -298,7 +338,7 @@ async fn reload(
         return Err("with signalbox, a change of the config needs a restart".into());
     }
     let old = state.loaded();
-    let (loaded, engine) = prepare(&new, true, me, Some((&*old, engine))).await?;
+    let (loaded, engine) = prepare(&new, true, me, turntable, Some((&*old, engine))).await?;
     let kept =
         |(name, new): &(&String, &Hosted)| old.functions.get(*name).is_some_and(|f| new.is(f));
     let kept = loaded.functions.iter().filter(kept).count();

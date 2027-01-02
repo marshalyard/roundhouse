@@ -336,12 +336,14 @@ fn what_failed_is_tried_again_and_refused_until_it_works() {
             calls: 1,
             memory: config.server.max_memory,
         };
-        let wasm = Wasm::new(room, None, Fetcher::new(None, None).unwrap()).unwrap();
+        let wasm = Wasm::new(room, None, Arc::new(Fetcher::new(None, None).unwrap())).unwrap();
         let loaded = Loaded {
             config: config.server.clone(),
             functions: BTreeMap::new(),
         };
-        let server = Server::bind(loaded, Tracer::off(), None).await.unwrap();
+        let server = Server::bind(loaded, Tracer::off(), None, Arc::new(|| Ok(())))
+            .await
+            .unwrap();
         let state = server.state();
         let mut told = Told::new(
             config.signalbox.clone().unwrap(),

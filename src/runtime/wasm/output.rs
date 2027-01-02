@@ -5,14 +5,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
-use telegraph::log::{Level, Line};
+use telegraph::log::Level;
 use tokio::io::AsyncWrite;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 
+use crate::runtime::output::Log;
 use crate::runtime::Ids;
-
-/// Shorter values are not looked for, as they would spoil other text.
-const SHORTEST_SECRET: usize = 8;
 
 /// The most that is logged for one call. The rest is dropped.
 const MOST: usize = 64 << 10;
@@ -22,11 +20,9 @@ const MOST: usize = 64 << 10;
 pub(super) struct Output(Arc<Mutex<Lines>>);
 
 struct Lines {
-    about: Arc<str>,
+    log: Log,
     /// `None` while it is started to see that it can be.
     ids: Option<Arc<Ids>>,
-    /// The longest first, so that one inside another does not leave a part of it.
-    secrets: Arc<[String]>,
     unfinished: Vec<u8>,
     left: usize,
     /// Whether the rest is being dropped.
@@ -34,29 +30,14 @@ struct Lines {
 }
 
 impl Output {
-    pub(super) fn new(about: Arc<str>, secrets: Arc<[String]>, ids: Option<Arc<Ids>>) -> Self {
+    pub(super) fn new(log: Log, ids: Option<Arc<Ids>>) -> Self {
         Self(Arc::new(Mutex::new(Lines {
-            about,
+            log,
             ids,
-            secrets,
             unfinished: Vec::new(),
             left: MOST,
             full: false,
         })))
-    }
-
-    /// The values to look for among `given`. One of several lines, such as a key from a file, is
-    /// looked for line by line.
-    pub(super) fn secrets(given: &[String]) -> Arc<[String]> {
-        let mut secrets: Vec<String> = given
-            .iter()
-            .flat_map(|value| value.lines())
-            .filter(|line| line.chars().count() >= SHORTEST_SECRET)
-            .map(String::from)
-            .collect();
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        secrets.dedup();
-        secrets.into()
     }
 
     /// Logs a line of our own among the function's, counted like them, as it may cause many.
@@ -98,20 +79,7 @@ impl Lines {
     }
 
     fn log(&self, line: &[u8], level: Option<Level>) {
-        let mut text = String::from_utf8_lossy(line).into_owned();
-        for secret in &*self.secrets {
-            if text.contains(secret.as_str()) {
-                text = text.replace(secret.as_str(), "***");
-            }
-        }
-        let line = match &self.ids {
-            Some(ids) => ids.line(&self.about, level),
-            None => Line {
-                level,
-                ..Line::about(&self.about)
-            },
-        };
-        line.write(&text);
+        self.log.write(line, level, self.ids.as_deref());
     }
 }
 

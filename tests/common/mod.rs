@@ -1,6 +1,8 @@
 //! Runs the real binary with real functions.
 #![allow(dead_code)]
 
+pub mod yard;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

@@ -71,3 +71,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: ./tests/image.sh
+      - run: ./tests/turntable.sh roundhouse:test

@@ -1,0 +1,542 @@
+//! Functions that are containers, with a turntable that does what the test says. `turntable.sh` has a
+//! real one.
+
+mod common;
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use common::yard::{by, reply, Yard};
+use common::*;
+
+const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
+const LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const CALL: &str = "/functions/f";
+
+/// An image for one processor.
+fn image(registry: &Registry, name: &str) -> String {
+    let image = json!({"schemaVersion": 2, "mediaType": IMAGE, "about": name,
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json"},
+        "layers": [{"mediaType": LAYER, "digest": format!("sha256:{}", "1".repeat(64)), "size": 5}]});
+    registry.put("manifests", image.to_string().as_bytes())
+}
+
+struct Test {
+    yard: Yard,
+    registry: Registry,
+    digest: String,
+    storage: TempDir,
+}
+
+impl Test {
+    fn new(application: impl Fn(&str, &str, &mut UnixStream) + Send + Sync + 'static) -> Self {
+        Self::with(Yard::new(application))
+    }
+
+    fn with(yard: Yard) -> Self {
+        let registry = Registry::new();
+        let digest = image(&registry, "one");
+        let storage = TempDir::new().unwrap();
+        Self {
+            yard,
+            registry,
+            digest,
+            storage,
+        }
+    }
+
+    /// With `f` in a container, and `w`, which is WebAssembly.
+    fn config(&self, more: &str) -> String {
+        self.config_of(&self.registry.reference(&self.digest), more)
+    }
+
+    fn config_of(&self, component: &str, more: &str) -> String {
+        let wasm = function().display();
+        self.yard.section()
+            + &format!(
+                "server: {{ listen: '127.0.0.1:0', max_concurrency: 50 }}\nstorage: {{ path: '{}' }}\n\
+                 registries: {{ '{}': {{ plain_http: true }} }}\nfunctions:\n  \
+                 w: {{ runtime: wasm, component: '{wasm}' }}\n  \
+                 f: {{ runtime: container, component: '{component}'{more} }}\n",
+                self.storage.path().display(),
+                self.registry.address
+            )
+    }
+
+    fn run(&self, more: &str) -> Roundhouse {
+        Roundhouse::run(&self.config(more))
+    }
+}
+
+fn hello(_: &str, _: &str, to: &mut UnixStream) {
+    reply(to, "hello");
+}
+
+/// An application that takes the request and says nothing, and does not close the connection either.
+fn silent(_: &str, _: &str, _: &mut UnixStream) {
+    std::thread::sleep(Duration::from_secs(20));
+}
+
+#[track_caller]
+fn not_started(reply: &Reply) -> u64 {
+    assert_eq!((reply.status, reply.refused()), (503, Some("not-started")));
+    let after = reply.head.split("retry-after: ").nth(1);
+    after.unwrap().lines().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn an_image_answers_calls() {
+    let test = Test::new(|head, body, to| {
+        let seen = json!({"head": head, "body": body}).to_string();
+        let length = seen.len();
+        // What is about this connection means nothing to the caller, and could confuse it.
+        let _ = write!(
+            to,
+            "HTTP/1.1 201 Made\r\nx-app: 1\r\nconnection: x-hop\r\nx-hop: 1\r\nkeep-alive: timeout=5\r\n\
+             roundhouse-refused: lie\r\ntransfer-encoding: chunked\r\n\r\n{length:x}\r\n{seen}\r\n0\r\n\r\n"
+        );
+    });
+    let more = ", memory: 128MiB, env: { MODE: live }, container: { port: 3000, command: [serve] }";
+    let roundhouse = test.run(more);
+    // Nothing runs before it is needed, but its image is there.
+    assert_eq!(test.yard.started(), 0);
+    let fetched = test.yard.fetched();
+    assert_eq!(fetched[0]["registry"], test.registry.address);
+    assert_eq!(fetched[0]["repository"], "shop/f");
+    assert_eq!(fetched[0]["digest"], test.digest);
+
+    let headers = "ce-id: 1\r\nconnection: close\r\nexpect: 100-continue\r\n";
+    let answer = roundhouse.send(&post("/functions/f/orders?a=b", headers, "{\"n\":1}"));
+    // One line of the server's own comes first, as the request asked for it.
+    let text = format!("{}\r\n\r\n{}", answer.head, answer.body);
+    let text = text.replace("HTTP/1.1 201", "http/1.1 201");
+    assert!(text.contains("http/1.1 201"), "{text}");
+    assert!(text.contains("x-app: 1"), "{text}");
+    for gone in ["x-hop", "keep-alive", "roundhouse-refused", "chunked"] {
+        assert!(!text.contains(gone), "{gone} in {text}");
+    }
+    let seen: Value = serde_json::from_str(&text[text.find("{\"head").unwrap()..]).unwrap();
+    assert_eq!(seen["body"], "{\"n\":1}");
+    let head = seen["head"].as_str().unwrap();
+    assert!(head.starts_with("POST /orders?a=b HTTP/1.1\r\n"), "{head}");
+    assert!(head.contains("host: shop.example\r\n"), "{head}");
+    assert!(head.contains("ce-id: 1\r\n"), "{head}");
+    assert!(!head.contains("expect"), "{head}");
+
+    assert_eq!(
+        test.yard.ask(0),
+        json!({"tenant": "default", "function": "f", "image": test.digest, "command": ["serve"],
+            "env": {"MODE": "live"}, "port": 3000, "memory": 128 << 20})
+    );
+    // The next calls find it running.
+    assert_eq!(roundhouse.get(CALL).status, 201);
+    assert_eq!(test.yard.started(), 1);
+    assert_eq!(roundhouse.get("/functions/w").status, 200);
+}
+
+#[test]
+fn a_call_is_answered_whole_or_not_at_all() {
+    let test = Test::new(|head, _, to| {
+        let _ = match head.split(' ').nth(1).unwrap() {
+            "/large" => write!(to, "HTTP/1.1 200 OK\r\n\r\n{}", "x".repeat(2000)),
+            "/half" => write!(to, "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhalf"),
+            "/odd" => write!(to, "SSH-2.0-OpenSSH\r\n\r\n"),
+            "/switch" => write!(to, "HTTP/1.1 101 Switching\r\nupgrade: x\r\n\r\n"),
+            "/none" => Ok(()),
+            _ => write!(to, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"),
+        };
+    });
+    let yaml = test.config("").replace(
+        "max_concurrency",
+        "max_response_size: 1KiB, max_concurrency",
+    );
+    let roundhouse = Roundhouse::run(&yaml);
+    for (path, status, reason) in [
+        ("/large", 502, "response-too-large"),
+        ("/half", 500, "crashed"),
+        ("/odd", 500, "crashed"),
+        ("/switch", 500, "crashed"),
+        ("/none", 500, "crashed"),
+    ] {
+        let answer = roundhouse.get(&format!("{CALL}{path}"));
+        assert_eq!(
+            (answer.status, answer.refused()),
+            (status, Some(reason)),
+            "{path}"
+        );
+    }
+    // None of this is a reason to start it again.
+    assert_eq!(roundhouse.get(CALL).body, "hello");
+    assert_eq!(test.yard.started(), 1);
+}
+
+#[test]
+fn the_image_for_this_processor_is_taken_from_a_list() {
+    let test = Test::new(hello);
+    let arm = image(&test.registry, "arm");
+    let list = |platforms: &[(&str, &str, &str)]| {
+        let images = platforms.iter().map(|(os, processor, digest)| {
+            json!({"mediaType": IMAGE, "digest": digest, "size": 9,
+                "platform": {"os": os, "architecture": processor}})
+        });
+        let list = json!({"schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": Value::from_iter(images)});
+        test.registry.put("manifests", list.to_string().as_bytes())
+    };
+    let other = format!("sha256:{}", "2".repeat(64));
+    let good = list(&[
+        ("linux", "amd64", &other),
+        ("windows", "arm64", &other),
+        ("linux", "arm64", &arm),
+        ("unknown", "unknown", &other),
+    ]);
+    let roundhouse = Roundhouse::run(&test.config_of(&test.registry.reference(&good), ""));
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(test.yard.fetched()[0]["digest"], arm);
+    assert_eq!(test.yard.ask(0)["image"], arm);
+
+    let without = list(&[("linux", "amd64", &other), ("linux", "s390x", &other)]);
+    let yaml = test.config_of(&test.registry.reference(&without), "");
+    roundhouse.reload(&yaml, "reload refused");
+    eventually("it says which there are", || {
+        roundhouse.says("no image for linux/arm64, only for linux/amd64, linux/s390x")
+    });
+    let wasm = test.registry.function();
+    roundhouse.reload(&test.config_of(&wasm, ""), "reload refused");
+    eventually("it says what it is", || roundhouse.says("is WebAssembly"));
+}
+
+#[test]
+fn the_registry_is_asked_for_each_tenant() {
+    let test = Test::new(hello);
+    let reference = test.registry.reference(&test.digest);
+    let yaml = test.config("")
+        + &format!(
+            "tenants:\n  other: {{ functions: {{ f: {{ runtime: container, component: '{reference}' }} }} }}\n"
+        );
+    let roundhouse = Roundhouse::run(&yaml);
+    // That the image is on the disk already does not show that this tenant may read it.
+    assert_eq!(test.registry.paths().len(), 2);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(roundhouse.get("/tenants/other/functions/f").status, 200);
+    assert_eq!(test.yard.started(), 2);
+    assert_eq!(test.yard.ask(1)["tenant"], "other");
+    drop(roundhouse);
+
+    // It starts while the registry is down.
+    test.registry.answers.lock().unwrap().clear();
+    let roundhouse = Roundhouse::run(&yaml);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+}
+
+#[test]
+fn an_image_that_cannot_be_fetched_is_refused() {
+    let test = Test::new(hello);
+    let roundhouse = test.run("");
+    let next = image(&test.registry, "two");
+    *test.yard.fails.lock().unwrap() = Some("it wants a volume".into());
+    let yaml = test.config_of(&test.registry.reference(&next), "");
+    roundhouse.reload(&yaml, "reload refused");
+    eventually("the reason", || roundhouse.says("it wants a volume"));
+    // What was there goes on.
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    // More than turntable gives any instance.
+    roundhouse.reload(&test.config(", memory: 2GiB"), "reload refused");
+    eventually("the limit", || roundhouse.says("memory_per_instance"));
+}
+
+#[test]
+fn one_that_does_not_listen_is_given_up() {
+    let test = Test::new(hello);
+    test.yard.listens.store(false, Ordering::SeqCst);
+    let roundhouse = test.run(", container: { start_timeout: 300ms }");
+    let after = not_started(&roundhouse.get(CALL));
+    assert_eq!(after, 1);
+    eventually("it is logged", || {
+        roundhouse.says("listens only on 127.0.0.1")
+    });
+    eventually("it is removed", || test.yard.there() == 0);
+
+    // It is not tried again at once, and nobody waits for that.
+    let began = Instant::now();
+    not_started(&roundhouse.get(CALL));
+    assert!(began.elapsed() < Duration::from_millis(250));
+    assert_eq!(test.yard.started(), 1);
+
+    test.yard.listens.store(true, Ordering::SeqCst);
+    eventually("it is tried again", || roundhouse.get(CALL).status == 200);
+    assert_eq!(test.yard.started(), 2);
+    let metrics = roundhouse.metrics();
+    let counted = r#"function="f",result="not_started"} "#;
+    assert!(metrics.contains(counted), "{metrics}");
+}
+
+#[test]
+fn one_that_ends_at_once_is_not_waited_for() {
+    let test = Test::new(hello);
+    test.yard.listens.store(false, Ordering::SeqCst);
+    let roundhouse = test.run("");
+    let call = roundhouse.open(&get(CALL));
+    eventually("it starts", || test.yard.started() == 1);
+    test.yard.say(0, "no config found");
+    test.yard.end(0, json!({"code": 3, "out_of_memory": false}));
+    let began = Instant::now();
+    not_started(&read(call));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    eventually("it is logged", || {
+        roundhouse.says("roundhouse:default:function/f: no config found")
+    });
+    eventually("it is logged", || roundhouse.says("it ended with code 3"));
+}
+
+#[test]
+fn what_turntable_refuses_is_said() {
+    let test = Test::new(hello);
+    let roundhouse = test.run("");
+    *test.yard.refuses.lock().unwrap() = Some((429, "there are 32 instances already".into()));
+    not_started(&roundhouse.get(CALL));
+    eventually("it is logged", || {
+        roundhouse.says("there are 32 instances already")
+    });
+    *test.yard.refuses.lock().unwrap() = None;
+    eventually("there is room", || roundhouse.get(CALL).status == 200);
+}
+
+#[test]
+fn one_that_ends_during_a_call_is_replaced() {
+    let test = Test::new(|head, _, to| match head.starts_with("POST") {
+        true => silent(head, "", to),
+        false => hello(head, "", to),
+    });
+    let roundhouse = test.run(", timeout: 15s");
+    let call = roundhouse.open(&post(CALL, "", ""));
+    eventually("it is called", || {
+        test.yard.calls.load(Ordering::SeqCst) == 1
+    });
+    // Nobody closes the connection, as with gVisor.
+    test.yard
+        .end(0, json!({"code": 137, "out_of_memory": true}));
+    let began = Instant::now();
+    let answer = read(call);
+    assert_eq!((answer.status, answer.refused()), (500, Some("crashed")));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    eventually("it is logged", || roundhouse.says("out of memory"));
+    eventually("its rest is removed", || test.yard.there() == 0);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(test.yard.started(), 2);
+}
+
+#[test]
+fn one_that_ended_between_calls_is_started_again() {
+    let test = Test::new(hello);
+    let roundhouse = test.run("");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    test.yard.end(0, json!({"code": 0, "out_of_memory": false}));
+    eventually("its rest is removed", || test.yard.there() == 0);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(test.yard.started(), 2);
+}
+
+#[test]
+fn one_that_took_too_long_is_not_trusted() {
+    let test = Test::new(|head, _, to| match head.starts_with("POST") {
+        true => silent(head, "", to),
+        false => {
+            std::thread::sleep(Duration::from_millis(700));
+            hello(head, "", to);
+        }
+    });
+    let roundhouse = test.run(", timeout: 1s, container: { per_instance: 2 }");
+    let late = roundhouse.open(&post(CALL, "", ""));
+    eventually("it is called", || {
+        test.yard.calls.load(Ordering::SeqCst) == 1
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    let other = roundhouse.open(&get(CALL));
+    let late = read(late);
+    assert_eq!((late.status, late.refused()), (504, Some("timed-out")));
+    // The other call on it is finished, and only then is it stopped.
+    assert_eq!(test.yard.there(), 1);
+    assert_eq!(read(other).status, 200);
+    eventually("it is stopped", || test.yard.there() == 0);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(test.yard.started(), 2);
+}
+
+#[test]
+fn starting_does_not_count_as_running() {
+    let test = Test::new(hello);
+    test.yard.listens.store(false, Ordering::SeqCst);
+    let roundhouse = test.run(", timeout: 500ms");
+    let call = roundhouse.open(&get(CALL));
+    std::thread::sleep(Duration::from_millis(1200));
+    test.yard.listens.store(true, Ordering::SeqCst);
+    assert_eq!(read(call).status, 200);
+    let metrics = roundhouse.metrics();
+    let ran = r#"roundhouse_call_seconds_sum{tenant="default",function="f"} "#;
+    let ran = metrics.split(ran).nth(1).unwrap().lines().next().unwrap();
+    assert!(ran.parse::<f64>().unwrap() < 0.5, "{ran}");
+}
+
+#[test]
+fn an_instance_has_no_more_calls_than_it_wants() {
+    let test = Test::new(|_, _, to| {
+        std::thread::sleep(Duration::from_millis(500));
+        reply(to, "hello");
+    });
+    let roundhouse = test.run(", concurrency: 20, container: { max_waiting: 2 }");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    let open: Vec<_> = (0..4)
+        .map(|number| {
+            let call = roundhouse.open(&get(CALL));
+            std::thread::sleep(Duration::from_millis(50));
+            // Only one reaches it.
+            assert_eq!(test.yard.calls.load(Ordering::SeqCst), 2, "{number}");
+            call
+        })
+        .collect();
+    let answers: Vec<Reply> = open.into_iter().map(read).collect();
+    let statuses: Vec<u16> = answers.iter().map(|answer| answer.status).collect();
+    assert_eq!(statuses, [200, 200, 200, 429]);
+    assert_eq!(answers[3].refused(), Some("busy"));
+    assert!(answers[3].head.contains("retry-after: 1"));
+    assert_eq!(test.yard.started(), 1);
+}
+
+#[test]
+fn a_caller_who_leaves_does_not_free_the_instance() {
+    let test = Test::new(|_, _, to| {
+        std::thread::sleep(Duration::from_millis(800));
+        reply(to, "hello");
+    });
+    let roundhouse = test.run("");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    let call = roundhouse.open(&get(CALL));
+    eventually("it is called", || {
+        test.yard.calls.load(Ordering::SeqCst) == 2
+    });
+    drop(call);
+    let began = Instant::now();
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert!(
+        began.elapsed() > Duration::from_millis(1100),
+        "both at once"
+    );
+    assert_eq!(test.yard.started(), 1);
+}
+
+#[test]
+fn without_turntable_the_rest_goes_on() {
+    let test = Test::with(Yard::away(hello));
+    let roundhouse = test.run("");
+    assert_eq!(roundhouse.get("/functions/w").status, 200);
+    not_started(&roundhouse.get(CALL));
+    let ready = roundhouse.get("/readyz");
+    assert_eq!(ready.status, 503);
+    assert!(ready.body.contains("turntable"), "{}", ready.body);
+    assert_eq!(roundhouse.get("/healthz").status, 200);
+
+    test.yard.open();
+    // Its image is fetched now.
+    eventually("turntable is found", || roundhouse.get(CALL).status == 200);
+    within(Duration::from_secs(15), "it is ready", || {
+        roundhouse.get("/readyz").status == 200
+    });
+}
+
+#[test]
+fn a_session_that_is_over_is_begun_again() {
+    let test = Test::new(hello);
+    let roundhouse = test.run("");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    test.yard.end_session();
+    eventually("the next call starts one", || {
+        roundhouse.get(CALL).status == 200 && test.yard.started() == 2
+    });
+}
+
+#[test]
+fn instances_end_with_roundhouse() {
+    let test = Test::new(hello);
+    let mut roundhouse = test.run("");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    roundhouse.signal("-TERM");
+    assert!(roundhouse.child.wait().unwrap().success());
+    assert_eq!(test.yard.there(), 0);
+    let requests = test.yard.requests();
+    assert_eq!(by(&requests, "DELETE").len(), 1, "{requests:?}");
+}
+
+#[test]
+fn a_reload_replaces_only_what_differs() {
+    let test = Test::new(hello);
+    let roundhouse = test.run("");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    roundhouse.reload(&test.config(""), "reloaded the config");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(test.yard.started(), 1);
+
+    roundhouse.reload(&test.config(", env: { A: b }"), "reloaded the config");
+    eventually("the old one is stopped", || test.yard.there() == 0);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(test.yard.ask(1)["env"], json!({"A": "b"}));
+
+    let moved = test.config("").replace("t.sock", "other.sock");
+    roundhouse.reload(&moved, "turntable: a change needs a restart");
+}
+
+#[test]
+fn check_disturbs_nothing() {
+    let test = Test::new(hello);
+    let yaml = test.config("");
+    let output = finish("check", &yaml);
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{text}");
+    // A session would end the one of a roundhouse that runs.
+    assert_eq!(test.yard.requests(), ["GET /readyz"]);
+    assert_eq!(test.registry.paths().len(), 1);
+
+    let away = yaml.replace("t.sock", "none.sock");
+    let output = finish("check", &away);
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success());
+    assert!(
+        text.contains("function `f`") && text.contains("turntable"),
+        "{text}"
+    );
+}
+
+#[test]
+fn its_output_is_logged_without_secrets_and_with_a_limit() {
+    let test = Test::new(hello);
+    let yaml = test.config(", env: { KEY: '${KEY}' }");
+    let roundhouse = Roundhouse::run_with(&yaml, &[("KEY", "correct-horse")]);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    test.yard.say(0, "the key is correct-horse");
+    eventually("its line", || {
+        roundhouse.says("roundhouse:default:function/f: the key is ***")
+    });
+    let long = "y".repeat(1000);
+    for _ in 0..400 {
+        test.yard.say(0, &long);
+    }
+    eventually("the limit", || roundhouse.says("it printed too much"));
+    let lines = roundhouse.lines.lock().unwrap();
+    let shown = lines.iter().filter(|line| line.ends_with(&long)).count();
+    assert!((100..300).contains(&shown), "{shown}");
+}
+
+#[test]
+fn what_is_kept_says_nothing_else() {
+    let test = Test::new(hello);
+    drop(test.run(""));
+    let code = Path::new(test.storage.path()).join("code");
+    let files = std::fs::read_dir(code).unwrap().count();
+    assert_eq!(files, 1, "only what the registry said about the image");
+}

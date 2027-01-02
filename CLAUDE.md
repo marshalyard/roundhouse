@@ -18,6 +18,7 @@ POINTSMAN=<path of its binary> cargo test --test pointsman -- --ignored
 ```
 
 The last one delivers events with the real pointsman. CI runs it with a release.
+`tests/turntable.sh` runs a container with the real turntable. It needs Linux and Docker 28, so CI runs it.
 
 ## Rules
 

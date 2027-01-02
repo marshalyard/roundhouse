@@ -20,16 +20,21 @@ pub enum Ended {
     Crashed,
     TimedOut,
     TooLarge,
+    /// Too many waited already.
+    Busy,
+    NotStarted,
     /// The caller left first.
     Cancelled,
 }
 
-const RESULTS: [(Ended, &str); 6] = [
+const RESULTS: [(Ended, &str); 8] = [
     (Ended::Ok, "ok"),
     (Ended::Error, "error"),
     (Ended::Crashed, "crashed"),
     (Ended::TimedOut, "timed_out"),
     (Ended::TooLarge, "too_large"),
+    (Ended::Busy, "busy"),
+    (Ended::NotStarted, "not_started"),
     (Ended::Cancelled, "cancelled"),
 ];
 
@@ -259,7 +264,7 @@ pub struct Call<'a> {
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        let ran = self.started.elapsed();
+        let ran = self.usage.ran(self.started);
         let seconds = ran.as_secs_f64();
         #[allow(clippy::cast_precision_loss)]
         let memory = self.usage.peak_memory() as f64;
@@ -270,11 +275,14 @@ impl Drop for Call<'_> {
                 *count += u64::from(*ended == self.ended);
             }
             counts.seconds.add(seconds);
-            counts.memory.add(memory);
+            // Containers do not say it of one call.
+            if memory > 0.0 {
+                counts.memory.add(memory);
+            }
         });
         self.metrics.used(self.function, "calls", 1);
         // Not one that the caller gave up on: whose fault that is cannot be told.
-        let failed = !matches!(self.ended, Ended::Ok | Ended::Cancelled);
+        let failed = !matches!(self.ended, Ended::Ok | Ended::Cancelled | Ended::Busy);
         self.metrics
             .used(self.function, "failed", u64::from(failed));
         // Many short calls make up what none of them does alone.

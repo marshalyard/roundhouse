@@ -14,7 +14,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::config::{self, named, Function, Signalbox};
-use crate::runtime::wasm::Wasm;
 use crate::runtime::Runtime;
 use crate::server::{Hosted, State};
 
@@ -23,7 +22,7 @@ pub struct Told {
     signalbox: Signalbox,
     server: config::Server,
     state: Arc<State>,
-    wasm: Arc<Wasm>,
+    runtime: Arc<dyn Runtime>,
     /// While the copy on disk is loaded, before anything is answered. Each is waited for then.
     starting: Arc<AtomicBool>,
     jobs: BTreeMap<Id, Job>,
@@ -52,7 +51,7 @@ impl Told {
         signalbox: Signalbox,
         server: &config::Server,
         state: Arc<State>,
-        wasm: Arc<Wasm>,
+        runtime: Arc<dyn Runtime>,
         starting: Arc<AtomicBool>,
     ) -> Self {
         let (end, ended) = mpsc::unbounded_channel();
@@ -60,7 +59,7 @@ impl Told {
             signalbox,
             server: server.clone(),
             state,
-            wasm,
+            runtime,
             starting,
             jobs: BTreeMap::new(),
             ended,
@@ -80,7 +79,7 @@ impl Told {
 
     fn serve(&mut self, name: &str, function: Hosted) {
         self.state.put(name, Some(function));
-        self.wasm.tidy();
+        self.runtime.tidy();
     }
 
     /// Ends the loading of a function that is no longer wanted.
@@ -92,12 +91,12 @@ impl Told {
 
     /// Loads in the background. [`Apply::ended`] says when it is done.
     fn start(&mut self, item: &Item, name: String, function: Function, failed: Option<String>) {
-        let wasm = self.wasm.clone();
+        let runtime = self.runtime.clone();
         let response = self.server.max_response_size;
         let old = self.state.loaded().functions.get(&name).cloned();
         let (end, id, spec) = (self.end.clone(), item.id.clone(), item.spec.clone());
         let running = tokio::spawn(async move {
-            let loaded = Hosted::load(&*wasm, &name, &function, response, old.as_ref()).await;
+            let loaded = Hosted::load(&*runtime, &name, &function, response, old.as_ref()).await;
             let _ = end.send(Ended { id, spec, loaded });
         });
         let job = Job {
@@ -141,7 +140,7 @@ impl Apply for Told {
         let (name, function) = self.read(item)?;
         if self.starting.load(Ordering::Relaxed) {
             let response = self.server.max_response_size;
-            let loaded = Hosted::load(&*self.wasm, &name, &function, response, None).await?;
+            let loaded = Hosted::load(&*self.runtime, &name, &function, response, None).await?;
             self.serve(&name, loaded);
             return Ok(Progress::Done);
         }
@@ -153,7 +152,7 @@ impl Apply for Told {
         self.forget(id);
         if let Ok((tenant, own)) = named(&id.name) {
             self.state.put(&key(&tenant, &own), None);
-            self.wasm.tidy();
+            self.runtime.tidy();
         }
         Ok(Progress::Done)
     }

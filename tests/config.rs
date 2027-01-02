@@ -330,3 +330,93 @@ fn a_function_can_have_at_most_the_memory_that_there_is_room_for() {
     assert_eq!(ok(&with("", "1MiB")).server.max_memory, 256 << 20);
     assert_eq!(ok(&with("", "1GiB")).server.max_memory, 1 << 30);
 }
+
+const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// A function `a` in a container, with further settings.
+fn container(more: &str) -> String {
+    format!(
+        "turntable: {{}}\nfunctions:\n  a: {{ runtime: container, component: 'goodshed:8070/shop/a@{DIGEST}'{more} }}"
+    )
+}
+
+#[test]
+fn a_container_needs_only_its_image() {
+    let config = ok(&container(""));
+    let turntable = config.turntable.unwrap();
+    let socket = "/run/turntable/turntable.sock";
+    assert_eq!(turntable.socket.to_str(), Some(socket));
+    assert_eq!(turntable.gate.to_str(), Some("/run/turntable/gate.sock"));
+    let Source::Container(image, settings) = &config.functions["a"].source else {
+        panic!("not a container");
+    };
+    assert_eq!(image.to_string(), format!("goodshed:8070/shop/a@{DIGEST}"));
+    assert_eq!(settings.port, 8080);
+    assert_eq!(settings.per_instance, 1);
+    assert_eq!(settings.start_timeout, Duration::from_secs(10));
+    assert_eq!(settings.max_waiting, 32);
+    assert!(settings.command.is_empty());
+
+    let config = ok(&container(
+        ", memory: 8GiB, container: { port: 3000, per_instance: 20, start_timeout: 1m, max_waiting: 5, command: [serve, -v] }",
+    )
+    .replace("{}", "{ socket: /a.sock, gate: /b.sock }"));
+    let turntable = config.turntable.unwrap();
+    assert_eq!(turntable.socket.to_str(), Some("/a.sock"));
+    assert_eq!(turntable.gate.to_str(), Some("/b.sock"));
+    // WebAssembly needs no more room for it, and has its own limit.
+    assert_eq!(config.server.max_memory, 256 << 20);
+    assert_eq!(config.functions["a"].memory, 8 << 30);
+    let Source::Container(_, settings) = &config.functions["a"].source else {
+        panic!("not a container");
+    };
+    assert_eq!(settings.port, 3000);
+    assert_eq!(settings.per_instance, 20);
+    assert_eq!(settings.start_timeout, Duration::from_secs(60));
+    assert_eq!(settings.max_waiting, 5);
+    assert_eq!(settings.command, ["serve", "-v"]);
+}
+
+#[test]
+fn a_container_that_cannot_be_is_refused() {
+    for (more, problem) in [
+        (", container: { port: 0 }", "container.port"),
+        (", container: { per_instance: 0 }", "container.per_instance"),
+        (
+            ", container: { start_timeout: 0s }",
+            "container.start_timeout",
+        ),
+        (", container: { max_waiting: 0 }", "container.max_waiting"),
+        (", container: { user: root }", "user"),
+        (", container: { volumes: [/data] }", "volumes"),
+        (", memory: 8MiB", "functions.a.memory"),
+        (", env: { PORT: '1' }", "functions.a.env.PORT"),
+        (", env: { a-b: '1' }", "functions.a.env.a-b"),
+        // Its network has no way out yet, and it must not look as if it had.
+        (
+            ", allow_http: ['https://api.example.com']",
+            "functions.a.allow_http",
+        ),
+    ] {
+        refused(&container(more), &[problem]);
+    }
+    refused(
+        &container("").replace("turntable: {}", ""),
+        &["functions.a.runtime", "`turntable`"],
+    );
+    for code in ["/a.tar", "goodshed:8070/shop/a:v1"] {
+        let text = format!(
+            "turntable: {{}}\nfunctions: {{ a: {{ runtime: container, component: '{code}' }} }}"
+        );
+        refused(&text, &["functions.a.component", "digest"]);
+    }
+    refused(
+        "functions: { a: { runtime: wasm, component: /a.wasm, memory: 8GiB } }",
+        &["functions.a.memory"],
+    );
+    // What only one runtime knows says nothing for another.
+    refused(
+        "functions: { a: { runtime: wasm, component: /a.wasm, container: {} } }",
+        &["functions.a.container"],
+    );
+}

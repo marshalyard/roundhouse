@@ -7,3 +7,4 @@ pub mod registry;
 pub mod runtime;
 pub mod server;
 pub mod signalbox;
+pub mod turntable;

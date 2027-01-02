@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 Runs functions. A function receives an HTTP request carrying a
 [CloudEvent](https://cloudevents.io) and answers with an HTTP response.
 
-> **Status: early.** It runs WebAssembly functions, and settings may still change between `0.x`
-> versions. Containers are [next](#plan). The
+> **Status: early.** It runs WebAssembly functions and, as a [first step](#functions-in-containers), container
+> images. Settings may still change between `0.x` versions. The
 > [design](https://marshalyard.github.io/docs/design/functions.html) covers the whole.
 
 A roundhouse is the building in a rail yard where engines of different kinds are kept and sent out
@@ -82,16 +82,16 @@ The caller gets the function's own response, or:
 | 404 | no such function |
 | 408 | the request's body took over 30 seconds to arrive |
 | 413 | the request is larger than `max_request_size` |
-| 429 | as many calls are running as the function's `concurrency` or `max_concurrency` allows; `Retry-After` says when to try again |
+| 429 | as many calls are running as the function's `concurrency` or `max_concurrency` allows, or too many wait for its [container](#functions-in-containers); `Retry-After` says when to try again |
 | 500 | the function crashed, ran out of memory or did not answer |
 | 502 | its response is larger than `max_response_size` |
-| 503 | no permissions were received from stationmaster yet, they are older than `max_age`, or a clock is wrong |
+| 503 | no permissions were received from stationmaster yet, they are older than `max_age`, or a clock is wrong. With `not-started` as the reason: its container did not start, and `Retry-After` says when to try again |
 | 504 | it ran longer than its `timeout` |
 
 These also have the header `Roundhouse-Refused` with the reason in a word, such as `not-found`, `busy` or `crashed`. So a
 caller can tell a `404` of roundhouse from one that the function gives. A function cannot send this header itself.
 
-A call is stopped when its caller disconnects.
+A call is stopped when its caller disconnects, unless it runs in a container, where nothing can stop it.
 
 ## Who may call
 
@@ -155,6 +155,52 @@ tenants:
   has the reload refused, after four attempts over at least 7 seconds.
 - A component can have up to 64 MiB. Redirects are not followed.
 
+## Functions in containers
+
+An image that answers HTTP can be a function, unchanged. [turntable](https://github.com/marshalyard/turntable) starts
+it, and its gate passes the calls in, so roundhouse itself has no access to Docker:
+
+```yaml
+turntable: {}                   # its files are in /run/turntable, unless `socket` and `gate` say otherwise
+registries:
+  goodshed.example: { sign_for: goodshed }
+functions:
+  shop-api:
+    runtime: container
+    component: "goodshed.example/shop/api@sha256:9c1e…"
+    memory: 256MiB              # of the whole instance
+    timeout: 30s
+    container:
+      port: 8080                # where it listens; it also gets this as PORT
+      per_instance: 20          # calls at once; 1 unless set
+      start_timeout: 10s        # how long a call waits for it
+      max_waiting: 32           # calls that wait at once; more get 429
+      command: [serve]          # in place of the image's own
+```
+
+Everything before the first call is done when roundhouse starts: the registry is asked whether the function's tenant may
+read the image, and turntable fetches it. If the image is a list for several processors, the one for this machine is
+taken.
+
+- **The first call starts it** and waits until it takes connections. After that it keeps running, until the function is
+  changed or removed or roundhouse stops. Stopping it when nobody calls is [not built yet](#plan), and neither is more
+  than one instance of a function. So set `per_instance` if the application can do several things at once; with 1, calls
+  go one after the other.
+- **It must listen on all addresses,** not only on `127.0.0.1`, which is a common default.
+- **Waiting is not running.** `timeout` starts when the instance gets the call. A caller may have to wait for
+  `start_timeout` and `timeout` together, so a destination in pointsman needs at least that.
+- **One that does not start** is tried again after 1 second, then 2, up to a minute. Until then callers get `503` at once.
+- **After a timeout it is replaced,** as it may go on with that call for good. Its other calls are finished first. If a
+  caller leaves, the call goes on and keeps its place.
+- **Memory lasts from one call to the next,** unlike with WebAssembly, and nothing else does: files can only be written
+  in `/tmp`, which is memory too. Two functions never share an instance.
+- **It can reach nobody.** A function with `allow_http` is refused until the gate can let such calls out.
+- **If turntable is away,** WebAssembly functions go on. Those in containers answer `503`, and `/readyz` says why.
+- **One roundhouse for each turntable.** A second one would end the instances of the first.
+
+What it may not do is up to turntable, and so is the most memory of an instance: see
+[its README](https://github.com/marshalyard/turntable#readme). `max_memory` is only for WebAssembly.
+
 ## With signalbox
 
 [signalbox](https://github.com/marshalyard/signalbox) can say which functions there are, so that nobody has to write
@@ -175,7 +221,7 @@ say nothing themselves.
 - **A variable is the tenant's own.** `${API_KEY}` of a function in tenant `shop` is read from
   `TENANT_SHOP__API_KEY` in the environment of roundhouse. No other variable can be named, and no file.
 - **Code comes from a registry,** named by its digest. A path on this machine is refused.
-- **A function may use at most `server.max_memory`,** which is 256 MiB unless set.
+- **A WebAssembly function may use at most `server.max_memory`,** which is 256 MiB unless set.
 - **Each function is fetched on its own,** so a slow registry holds up only what is in it. Until it is there,
   `yard` shows `pending`, and what ran before goes on.
 - **It goes on while signalbox is down.** What it was told is kept in `storage.path`, and loaded before anything is
@@ -228,6 +274,8 @@ never accept the event should answer 4xx. Take care with these:
 
 ## Writing a function
 
+This is about WebAssembly; [containers](#functions-in-containers) are any image that answers HTTP.
+
 A function is a WebAssembly component that exports `wasi:http/incoming-handler` 0.2. In Rust,
 [wstd](https://crates.io/crates/wstd) makes one from an `async fn`.
 
@@ -248,16 +296,17 @@ always stays.
 ## Operating
 
 - `GET /healthz` and `GET /readyz` answer `200` while roundhouse serves. It loads every function
-  before it listens, so it is ready as soon as it answers.
+  before it listens, so it is ready as soon as it answers. With `turntable` set, `/readyz` answers `503` while that or
+  its gate is away, although WebAssembly functions go on.
 - `GET /metrics` is in the Prometheus format. These three need no token, so limit who can reach them.
 - On `SIGTERM` or `SIGINT` it refuses new callers, lets running calls finish and exits. After 25
   seconds, or a second signal, it cuts them off. pointsman sends such an event again.
 
 | Metric | For each function |
 |---|---|
-| `roundhouse_calls_total` | calls, by `result`: `ok`, `error` (it answered 5xx), `crashed`, `timed_out`, `too_large` or `cancelled` (the caller left) |
-| `roundhouse_call_seconds` | how long calls ran, as a histogram |
-| `roundhouse_call_peak_memory_bytes` | the most memory each call used, as a histogram |
+| `roundhouse_calls_total` | calls, by `result`: `ok`, `error` (it answered 5xx), `crashed`, `timed_out`, `too_large`, `busy` (too many waited for its container), `not_started` or `cancelled` (the caller left) |
+| `roundhouse_call_seconds` | how long calls ran, as a histogram, without the wait for a container |
+| `roundhouse_call_peak_memory_bytes` | the most memory each call used, as a histogram; not for containers |
 | `roundhouse_calls_running` | calls running now |
 | `roundhouse_throttled_total` | calls answered `429` |
 | `roundhouse_prepare_seconds` | how long it took to load |
@@ -292,7 +341,7 @@ A new `max_concurrency`, `max_memory` or `compiled_ttl` loads every function aga
 reserves its room when it is made. Without `max_memory` there is room for functions of up to 256 MiB,
 or for the largest one if that is more. So the first function above that also loads all of them again.
 
-`server.listen`, `storage.path`, `stationmaster`, `signalbox` and `tracing` need a restart, and a reload that changes
+`server.listen`, `storage.path`, `stationmaster`, `signalbox`, `turntable` and `tracing` need a restart, and a reload that changes
 them is refused. With `signalbox` every reload is. The environment of a running process cannot change, so rotate a secret with
 `${file:/path}`. While old calls finish, both versions of a function are in memory.
 
@@ -320,6 +369,9 @@ off. A level is only on roundhouse's own lines about a function.
 A value that `env` took with `${NAME}`, or a file that is the whole value, shows as `***` if it has 8 characters or
 more. It is no protection against a function that prints it in another form, such as in base64.
 
+What a container prints has no call in it, as several may run at once. An application that wants that can write the
+`traceparent` of the request into its line. More than 256 KiB in a minute are not shown.
+
 With a logbook, the lines of functions and roundhouse's own go there too, where those whom a policy lets can search
 them:
 
@@ -333,7 +385,7 @@ is away, up to 4 MiB of lines wait, and the rest are only on standard error.
 ## Plan
 
 1. WebAssembly functions. Working; still to be tested on a Raspberry Pi.
-2. Functions in containers, stopped when idle.
+2. Functions in containers. One instance works; next are several, stopped when nobody calls, and calls out.
 3. Packages of source in different languages.
 
 ## License

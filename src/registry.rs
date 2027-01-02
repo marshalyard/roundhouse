@@ -23,7 +23,11 @@ use crate::config::Storage;
 use crate::kept::{sha256, Kept, Use};
 use crate::runtime::about;
 
-const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
+/// Images and lists of them, as the standard and Docker name them.
+const IMAGES: &str = "application/vnd.oci.image.manifest.v1+json, \
+                      application/vnd.oci.image.index.v1+json, \
+                      application/vnd.docker.distribution.manifest.v2+json, \
+                      application/vnd.docker.distribution.manifest.list.v2+json";
 /// The second was used before the first was agreed on.
 const WASM: [&str; 2] = [
     "application/wasm",
@@ -96,6 +100,20 @@ enum Problem {
 struct Image {
     #[serde(default)]
     layers: Vec<Layer>,
+    /// If it is a list of images for several processors.
+    manifests: Option<Vec<Listed>>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    digest: String,
+    platform: Option<Platform>,
+}
+
+#[derive(Deserialize)]
+struct Platform {
+    os: String,
+    architecture: String,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +155,45 @@ impl Fetcher {
         fetched
             .await
             .map_err(|problem: String| format!("{from}: {problem}"))
+    }
+
+    /// The digest of a container image for `architecture`, as Linux names it. The registry is asked in
+    /// the name of `function`, so an answer shows that its tenant may read the image. The engine, which
+    /// has one store for all tenants, could not tell.
+    pub async fn image(
+        &self,
+        function: &str,
+        from: &Reference,
+        architecture: &str,
+    ) -> Result<(String, Vec<Use>), String> {
+        let found = async {
+            let mut used = Vec::new();
+            let image = self.file(function, from, "manifests", &from.digest, None, &mut used);
+            let mut image = self::image(&image.await?)?;
+            let mut digest = from.digest.clone();
+            if let Some(list) = &image.manifests {
+                digest = choose(list, architecture)?;
+                let one = self.file(function, from, "manifests", &digest, None, &mut used);
+                image = self::image(&one.await?)?;
+            }
+            if image.layers.iter().any(Layer::is_wasm) {
+                return Err("this is WebAssembly, which `runtime: wasm` runs".into());
+            }
+            if image.layers.is_empty() {
+                return Err("not an image that can run".into());
+            }
+            Ok((format!("sha256:{digest}"), used))
+        };
+        found
+            .await
+            .map_err(|problem: String| format!("{from}: {problem}"))
+    }
+
+    /// What the registry wants to see from `function`, if it wants a token. It lasts for a minute.
+    pub fn token(&self, function: &str, from: &Reference) -> Result<Option<String>, String> {
+        let audience = from.sign_for.as_ref();
+        let token = audience.map(|audience| self.sign(function, audience));
+        token.transpose()
     }
 
     pub fn tidy(&self) {
@@ -216,11 +273,12 @@ impl Fetcher {
         }
         let scheme = if from.plain_http { "http" } else { "https" };
         let mut request = Request::get(format!("{scheme}://{}{path}", from.registry))
-            .header(ACCEPT, format!("{IMAGE}, */*;q=0.1"))
+            .header(ACCEPT, format!("{IMAGES}, */*;q=0.1"))
             .body(Full::<Bytes>::default())
             .map_err(|problem| Problem::Final(problem.to_string()))?;
-        if let Some(audience) = &from.sign_for {
-            let token = self.sign(function, audience).map_err(Problem::Final)?;
+        if let Some(token) = self.token(function, from).map_err(Problem::Final)? {
+            let token = HeaderValue::try_from(token);
+            let token = token.map_err(|problem| Problem::Final(problem.to_string()))?;
             request.headers_mut().insert(HEADER, token);
         }
         let answer = timeout(SILENCE, http.request(request)).await;
@@ -238,22 +296,51 @@ impl Fetcher {
     }
 
     /// In the name of the function, so that the registry can tell the tenants apart.
-    fn sign(&self, function: &str, audience: &Name) -> Result<HeaderValue, String> {
+    fn sign(&self, function: &str, audience: &Name) -> Result<String, String> {
         let me = self.me.as_ref();
         let me = me.ok_or("there is no key to sign with; `roundhouse run` makes one")?;
         let (tenant, name) = parts(function);
         let caller = format!("roundhouse:{tenant}:function/{name}").parse()?;
-        let token = me.token(&caller, &[audience], SHORT);
-        HeaderValue::try_from(token).map_err(|problem| problem.to_string())
+        Ok(me.token(&caller, &[audience], SHORT))
     }
 }
 
+impl Layer {
+    fn is_wasm(&self) -> bool {
+        WASM.contains(&self.media_type.as_str())
+    }
+}
+
+fn image(bytes: &[u8]) -> Result<Image, String> {
+    serde_json::from_slice(bytes).map_err(|problem| format!("not an image: {problem}"))
+}
+
+/// The digits of the image in `list` that runs on `architecture`.
+fn choose(list: &[Listed], architecture: &str) -> Result<String, String> {
+    let wanted = match architecture {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let of = |one: &Listed| {
+        let platform = one.platform.as_ref()?;
+        // What is no image, such as a signature, says `unknown`.
+        (platform.os != "unknown").then(|| format!("{}/{}", platform.os, platform.architecture))
+    };
+    let wanted = format!("linux/{wanted}");
+    if let Some(one) = list.iter().find(|one| of(one).as_ref() == Some(&wanted)) {
+        let digits = digits(&one.digest).ok_or("its image has no sha256 digest")?;
+        return Ok(digits.into());
+    }
+    let there: Vec<String> = list.iter().filter_map(of).collect();
+    let there = there.join(", ");
+    Err(format!("no image for {wanted}, only for {there}"))
+}
+
 /// The file with the code of an image.
-fn layer(image: &[u8]) -> Result<Layer, String> {
-    let image: Image =
-        serde_json::from_slice(image).map_err(|problem| format!("not an image: {problem}"))?;
-    let is_wasm = |layer: &Layer| WASM.contains(&layer.media_type.as_str());
-    let mut wasm = image.layers.into_iter().filter(is_wasm);
+fn layer(bytes: &[u8]) -> Result<Layer, String> {
+    let image = image(bytes)?;
+    let mut wasm = image.layers.into_iter().filter(Layer::is_wasm);
     let (Some(layer), None) = (wasm.next(), wasm.next()) else {
         return Err("not an image with one WebAssembly component".into());
     };

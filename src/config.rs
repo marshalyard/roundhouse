@@ -31,6 +31,15 @@ pub struct Config {
     pub signalbox: Option<Signalbox>,
     /// Where the lines of functions go, besides standard error.
     pub logbook: Option<Logbook>,
+    /// What starts containers. Without it, no function can be one.
+    pub turntable: Option<Turntable>,
+}
+
+/// The files behind which turntable and its gate are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turntable {
+    pub socket: PathBuf,
+    pub gate: PathBuf,
 }
 
 /// The server that says which functions there are, and what of this file holds for them too.
@@ -40,6 +49,7 @@ pub struct Signalbox {
     pub server: telegraph::config::Signalbox,
     defaults: Limits,
     registries: BTreeMap<String, RegistryFile>,
+    runs_containers: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +67,7 @@ pub struct Server {
     pub max_response_size: usize,
     /// Calls at once, of all functions together.
     pub max_concurrency: u32,
-    /// The most memory that any function may have for a call, in bytes.
+    /// The most memory that a WebAssembly function may have for a call, in bytes.
     pub max_memory: usize,
     pub token: Option<String>,
 }
@@ -70,7 +80,7 @@ pub struct Function {
     pub secrets: Vec<String>,
     /// How long one call may run.
     pub timeout: Duration,
-    /// The most memory one call may use, in bytes.
+    /// The most memory one call may use, in bytes, or for a container one instance.
     pub memory: usize,
     /// Calls at once.
     pub concurrency: u32,
@@ -112,6 +122,23 @@ impl Origin {
 pub enum Source {
     /// A WebAssembly component.
     Wasm(Code),
+    /// A container image that answers HTTP.
+    Container(Reference, Container),
+}
+
+/// What only a function in a container has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    /// Where it listens.
+    pub port: u16,
+    /// Calls at once in one instance.
+    pub per_instance: u32,
+    /// How long a call waits for an instance.
+    pub start_timeout: Duration,
+    /// How many calls wait at once.
+    pub max_waiting: u32,
+    /// In place of the image's own, if there is one.
+    pub command: Vec<String>,
 }
 
 /// Where the code of a function is.
@@ -142,6 +169,14 @@ struct File {
     tracing: TracingFile,
     signalbox: Option<SignalboxFile>,
     logbook: Option<LogbookFile>,
+    turntable: Option<TurntableFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurntableFile {
+    socket: Option<String>,
+    gate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -211,18 +246,33 @@ struct FunctionFile {
     timeout: Option<String>,
     memory: Option<String>,
     concurrency: Option<u32>,
+    container: Option<ContainerFile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerFile {
+    port: Option<u16>,
+    per_instance: Option<u32>,
+    start_timeout: Option<String>,
+    max_waiting: Option<u32>,
+    #[serde(default)]
+    command: Vec<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RuntimeFile {
     Wasm,
+    Container,
 }
 
 /// The most memory a WebAssembly function can address.
 const MOST_MEMORY: usize = 4 << 30;
 /// Room for functions that come later, unless the config says how much.
 const ROOM: usize = 256 << 20;
+/// The least that turntable gives a container.
+const LEAST_CONTAINER: usize = 16 << 20;
 
 /// Reads a config file's `text`. `env` looks up environment variables.
 pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Errors> {
@@ -270,6 +320,17 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
             check.fail(&format!("{at}.sign_for"), problem);
         }
     }
+    let turntable = file.turntable.map(|raw| {
+        let mut path = |name: &str, raw, default: &str| {
+            let at = format!("turntable.{name}");
+            check.value(&at, raw, default.into(), |text| Ok(PathBuf::from(text)))
+        };
+        Turntable {
+            socket: path("socket", raw.socket, "/run/turntable/turntable.sock"),
+            gate: path("gate", raw.gate, "/run/turntable/gate.sock"),
+        }
+    });
+    let runs_containers = turntable.is_some();
     let stationmaster = check.stationmaster(file.stationmaster);
     let is_told = file.signalbox.is_some();
     if is_told {
@@ -295,8 +356,14 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
     for (tenant, at, raw) in all {
         for (name, raw) in raw {
             let at = format!("{at}functions.{name}");
-            if let Some(function) = function(&mut check, &at, &name, raw, defaults, &registries) {
-                if says_most && function.memory > server.max_memory {
+            let whole = Whole {
+                defaults,
+                registries: &registries,
+                runs_containers,
+            };
+            if let Some(function) = function(&mut check, &at, &name, raw, &whole) {
+                let is_wasm = matches!(function.source, Source::Wasm(_));
+                if says_most && is_wasm && function.memory > server.max_memory {
                     check.fail(&format!("{at}.memory"), "is more than server.max_memory");
                 }
                 functions.insert(key(&tenant, &name), function);
@@ -312,11 +379,14 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         server,
         defaults,
         registries,
+        runs_containers,
     });
 
     if !says_most {
         // A larger function is fine then.
-        let largest = functions.values().map(|function| function.memory).max();
+        let wasm = functions.values();
+        let wasm = wasm.filter(|function| matches!(function.source, Source::Wasm(_)));
+        let largest = wasm.map(|function| function.memory).max();
         server.max_memory = server.max_memory.max(largest.unwrap_or(0));
     }
 
@@ -329,6 +399,7 @@ pub fn load(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, 
         tracing,
         signalbox,
         logbook,
+        turntable,
     })
 }
 
@@ -353,15 +424,20 @@ impl Signalbox {
             own_variables(&tenant, value).map_err(|problem| format!("env.{name}: {problem}"))?;
         }
         let mut check = Check::new(env);
-        let registries = &self.registries;
-        let function = function(&mut check, "function", &own, raw, self.defaults, registries);
+        let whole = Whole {
+            defaults: self.defaults,
+            registries: &self.registries,
+            runs_containers: self.runs_containers,
+        };
+        let function = function(&mut check, "function", &own, raw, &whole);
         check.finish(()).map_err(|errors| errors.to_string())?;
         let function = function.ok_or("it cannot be read")?;
         // A path would be read from this machine.
-        if !matches!(function.source, Source::Wasm(Code::Registry(_))) {
+        if matches!(function.source, Source::Wasm(Code::File(_))) {
             return Err("component: only code of a registry, by its digest".into());
         }
-        if function.memory > max_memory {
+        let is_wasm = matches!(function.source, Source::Wasm(_));
+        if is_wasm && function.memory > max_memory {
             return Err("memory: is more than server.max_memory of this roundhouse".into());
         }
         Ok((key(&tenant, &own), function))
@@ -461,9 +537,6 @@ fn limits(check: &mut Check, at: &str, raw: LimitsFile, base: Limits) -> Limits 
     }
     let field = format!("{at}.memory");
     let memory = check.value(&field, raw.memory, base.memory, bytes);
-    if memory > MOST_MEMORY {
-        check.fail(&field, "must be at most 4GiB");
-    }
     let concurrency = raw.concurrency.unwrap_or(base.concurrency);
     if concurrency == 0 {
         check.fail(&format!("{at}.concurrency"), "must be at least 1");
@@ -492,13 +565,19 @@ fn origin(check: &mut Check, field: &str, raw: &str) -> Option<Origin> {
     origin
 }
 
+/// What the rest of the file says for every function.
+struct Whole<'a> {
+    defaults: Limits,
+    registries: &'a BTreeMap<String, RegistryFile>,
+    runs_containers: bool,
+}
+
 fn function(
     check: &mut Check,
     at: &str,
     name: &str,
     raw: FunctionFile,
-    defaults: Limits,
-    registries: &BTreeMap<String, RegistryFile>,
+    whole: &Whole,
 ) -> Option<Function> {
     check.short_name(at, name);
     let own = LimitsFile {
@@ -506,10 +585,10 @@ fn function(
         memory: raw.memory,
         concurrency: raw.concurrency,
     };
-    let limits = limits(check, at, own, defaults);
+    let limits = limits(check, at, own, whole.defaults);
     let field = format!("{at}.allow_http");
     let allow_http = raw.allow_http.iter();
-    let allow_http = allow_http
+    let allow_http: Vec<_> = allow_http
         .filter_map(|raw| origin(check, &field, raw))
         .collect();
     let mut env = BTreeMap::new();
@@ -524,19 +603,63 @@ fn function(
             env.insert(name, text);
         }
     }
-    let source = match raw.runtime {
+    let memory = format!("{at}.memory");
+    match raw.runtime {
         RuntimeFile::Wasm => {
-            let field = format!("{at}.component");
-            let Some(path) = raw.component else {
-                check.fail(
-                    &field,
-                    "the path of a component is needed, or its place in a registry",
-                );
-                return None;
-            };
-            let text = check.text(&field, &path)?;
-            let code = code(&text, registries).map_err(|problem| check.fail(&field, &problem));
-            Source::Wasm(code.ok()?)
+            if raw.container.is_some() {
+                let problem = "is only for `runtime: container`";
+                check.fail(&format!("{at}.container"), problem);
+            }
+            if limits.memory > MOST_MEMORY {
+                check.fail(&memory, "must be at most 4GiB");
+            }
+        }
+        RuntimeFile::Container => {
+            if !whole.runs_containers {
+                let problem = "needs the `turntable` section of roundhouse's config";
+                check.fail(&format!("{at}.runtime"), problem);
+            }
+            if limits.memory < LEAST_CONTAINER {
+                check.fail(&memory, "must be at least 16MiB for a container");
+            }
+            if !raw.allow_http.is_empty() {
+                let problem = "is not possible for a container yet; it can reach nobody";
+                check.fail(&format!("{at}.allow_http"), problem);
+            }
+            for name in env.keys() {
+                let field = format!("{at}.env.{name}");
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                if name == "PORT" {
+                    check.fail(&field, "is set from `container.port`");
+                } else if !name.bytes().all(plain) {
+                    check.fail(&field, "can only have letters, digits and `_`");
+                }
+            }
+        }
+    }
+    let field = format!("{at}.component");
+    let Some(component) = raw.component else {
+        let problem = match raw.runtime {
+            RuntimeFile::Wasm => "the path of a component is needed, or its place in a registry",
+            RuntimeFile::Container => "the place of an image in a registry is needed",
+        };
+        check.fail(&field, problem);
+        return None;
+    };
+    let text = check.text(&field, &component)?;
+    let code = code(&text, whole.registries);
+    let code = code.map_err(|problem| check.fail(&field, &problem)).ok()?;
+    let source = match (raw.runtime, code) {
+        (RuntimeFile::Wasm, code) => Source::Wasm(code),
+        (RuntimeFile::Container, Code::Registry(image)) => {
+            let settings = raw.container.unwrap_or_default();
+            Source::Container(image, container(check, at, settings))
+        }
+        (RuntimeFile::Container, Code::File(_)) => {
+            let problem = "has to be an image in a registry with its digest, such as \
+                           goodshed.example/shop/api@sha256:4b1d…";
+            check.fail(&field, problem);
+            return None;
         }
     };
     Some(Function {
@@ -548,6 +671,33 @@ fn function(
         concurrency: limits.concurrency,
         allow_http,
     })
+}
+
+fn container(check: &mut Check, at: &str, raw: ContainerFile) -> Container {
+    let start = format!("{at}.container.start_timeout");
+    let usual = Duration::from_secs(10);
+    let start_timeout = check.value(&start, raw.start_timeout, usual, duration);
+    if start_timeout.is_zero() {
+        check.fail(&start, "must be longer than zero");
+    }
+    let container = Container {
+        port: raw.port.unwrap_or(8080),
+        per_instance: raw.per_instance.unwrap_or(1),
+        start_timeout,
+        max_waiting: raw.max_waiting.unwrap_or(32),
+        command: raw.command,
+    };
+    // The first call always waits, as nothing runs before it.
+    for (name, value) in [
+        ("port", u32::from(container.port)),
+        ("per_instance", container.per_instance),
+        ("max_waiting", container.max_waiting),
+    ] {
+        if value == 0 {
+            check.fail(&format!("{at}.container.{name}"), "must be at least 1");
+        }
+    }
+    container
 }
 
 /// A path, unless it names a registry of the config or has a digest.

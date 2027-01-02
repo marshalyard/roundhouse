@@ -38,7 +38,7 @@ const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 const MAX_CONNECTIONS: usize = 512;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// About one connection, so they end here and mean nothing to the function.
-const HOP_BY_HOP: [HeaderName; 7] = [
+pub(crate) const HOP_BY_HOP: [HeaderName; 7] = [
     CONNECTION,
     TE,
     TRAILER,
@@ -47,6 +47,9 @@ const HOP_BY_HOP: [HeaderName; 7] = [
     HeaderName::from_static("keep-alive"),
     HeaderName::from_static("proxy-connection"),
 ];
+
+/// Says why functions cannot be called, if something is in the way.
+pub type Ready = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 pub struct Server {
     listener: TcpListener,
@@ -177,10 +180,11 @@ pub struct State {
     pub tracer: Tracer,
     /// Absent without stationmaster.
     guard: Option<Guard>,
+    ready: Ready,
 }
 
 impl State {
-    fn new(loaded: Loaded, tracer: Tracer, guard: Option<Guard>) -> Self {
+    fn new(loaded: Loaded, tracer: Tracer, guard: Option<Guard>, ready: Ready) -> Self {
         let metrics = Metrics::default();
         show(&metrics, &loaded);
         Self {
@@ -189,6 +193,7 @@ impl State {
             metrics,
             tracer,
             guard,
+            ready,
         }
     }
 
@@ -232,9 +237,15 @@ fn show(metrics: &Metrics, loaded: &Loaded) {
 }
 
 impl Server {
-    pub async fn bind(loaded: Loaded, tracer: Tracer, guard: Option<Guard>) -> io::Result<Self> {
+    /// `ready` is what `/readyz` says. Every function is loaded before this.
+    pub async fn bind(
+        loaded: Loaded,
+        tracer: Tracer,
+        guard: Option<Guard>,
+        ready: Ready,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(loaded.config.listen).await?;
-        let state = Arc::new(State::new(loaded, tracer, guard));
+        let state = Arc::new(State::new(loaded, tracer, guard, ready));
         Ok(Self { listener, state })
     }
 
@@ -259,18 +270,12 @@ impl Server {
     }
 }
 
-/// Why it cannot take calls, if it cannot, as `/readyz` says and as signalbox is told. It is ready as
-/// soon as it listens: every function is loaded before that.
-pub fn readiness() -> Result<(), String> {
-    Ok(())
-}
-
 async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     let metrics = || {
         let spans = state.tracer.counts();
         state.metrics.render(spans, state.guard.as_ref())
     };
-    if let Some(answer) = operate(&request, readiness, metrics) {
+    if let Some(answer) = operate(&request, || (state.ready)(), metrics) {
         return answer;
     }
     let parent = request.headers().get(TRACEPARENT);
@@ -282,7 +287,8 @@ async fn respond(state: &State, request: Request<Incoming>) -> Reply {
         response.headers_mut().remove(REFUSED);
     } else {
         let reason = HeaderValue::from_static(reason(response.status()));
-        response.headers_mut().insert(REFUSED, reason);
+        // Some of ours said it already.
+        response.headers_mut().entry(REFUSED).or_insert(reason);
     }
     if let Some(mut span) = span {
         let code = response.status().as_u16();
@@ -426,17 +432,41 @@ async fn handle(
                     StatusCode::BAD_GATEWAY,
                     "the response is too large",
                 ),
+                CallError::Busy => (
+                    Ended::Busy,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many calls are waiting",
+                ),
+                CallError::NotStarted(..) => (
+                    Ended::NotStarted,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the function did not start",
+                ),
             };
             // The reason is for whoever runs the function. The caller may be anyone.
             ids.line(&about(&name), Some(Level::Error))
                 .write(&problem.to_string());
-            (ended, answer(status, text), Some(problem.to_string()))
+            let mut answer = answer(status, text);
+            if problem == CallError::Busy {
+                state.metrics.throttled(&name);
+                answer = with(answer, RETRY_AFTER, "1");
+            }
+            if let CallError::NotStarted(_, after) = &problem {
+                // Rounded up, as a little too early is refused again.
+                let after = after.as_secs() + u64::from(after.subsec_nanos() > 0);
+                let after = HeaderValue::from(after.max(1));
+                answer.headers_mut().insert(RETRY_AFTER, after);
+                answer = with(answer, REFUSED, "not-started");
+            }
+            (ended, answer, Some(problem.to_string()))
         }
     };
     call.ended = ended;
     if let Some(span) = span {
         let memory = i64::try_from(call.usage.peak_memory()).unwrap_or(i64::MAX);
-        span.number("roundhouse.peak_memory_bytes", memory);
+        if memory > 0 {
+            span.number("roundhouse.peak_memory_bytes", memory);
+        }
     }
     (response, problem)
 }
