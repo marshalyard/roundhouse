@@ -215,7 +215,7 @@ fn one_function_cannot_take_every_place() {
 fn a_function_calls_only_the_addresses_it_is_allowed() {
     let (allowed, other) = (api(DONE), api(DONE));
     let settings = format!(", allow_http: ['http://{}']", allowed.address);
-    let roundhouse = Roundhouse::with("", &settings);
+    let roundhouse = Roundhouse::with(&internal(&allowed), &settings);
     let fetch = |url: String| roundhouse.get(&format!("/functions/f/fetch?{url}")).body;
 
     let sent = fetch(format!("http://{}/mail/1", allowed.address));
@@ -233,11 +233,64 @@ fn a_function_calls_only_the_addresses_it_is_allowed() {
     eventually("the reason", || roundhouse.says(&refused));
 }
 
+/// Otherwise whoever may write a function could reach what only this machine can.
+#[test]
+fn a_function_cannot_call_what_is_internal() {
+    let (api, allowed) = (api(DONE), api(DONE));
+    let port = api.address.split_once(':').unwrap().1;
+    let hosts = [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+        "169.254.169.254",
+    ];
+    let all: Vec<String> = ["http", "https"]
+        .iter()
+        .flat_map(|scheme| hosts.map(|host| format!("{scheme}://{host}:{port}")))
+        .collect();
+    let roundhouse = Roundhouse::with(&internal(&allowed), &format!(", allow_http: {all:?}"));
+    for origin in all {
+        let said = roundhouse.get(&format!("/functions/f/fetch?{origin}/secret"));
+        assert_eq!(said.body, "refused", "{origin}");
+        let why = format!("refused a request to {origin}, as it is not on the public internet");
+        eventually(&why, || roundhouse.says(&why));
+    }
+    assert!(!roundhouse.says("/secret"));
+    assert!(api.received.lock().unwrap().is_empty(), "it connected");
+}
+
+/// Encrypted, and only with who has a certificate that the system trusts.
+#[test]
+fn a_function_calls_over_https() {
+    let (trusted, other) = (Tls::new(), Tls::new());
+    let all = format!("['{}', '{}']", trusted.origin, other.origin);
+    let yaml = config(
+        shared_storage(),
+        &format!(", allow_internal: {all}"),
+        &format!(", allow_http: {all}"),
+        function(),
+    );
+    let certificate = trusted.certificate();
+    let env = [
+        ("SSL_CERT_FILE", certificate.to_str().unwrap()),
+        ("SSL_CERT_DIR", ""),
+    ];
+    let roundhouse = Roundhouse::run_with(&yaml, &env);
+    let fetch = |tls: &Tls| {
+        roundhouse
+            .get(&format!("/functions/f/fetch?{}/", tls.origin))
+            .body
+    };
+    assert_eq!(fetch(&trusted), "sent: 200 OK", "{:?}", roundhouse.lines);
+    assert_eq!(fetch(&other), "refused");
+}
+
 #[test]
 fn a_function_is_not_taken_elsewhere_by_a_redirect() {
     let elsewhere = api("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     let settings = format!(", allow_http: ['http://{}']", elsewhere.address);
-    let reply = Roundhouse::with("", &settings)
+    let reply = Roundhouse::with(&internal(&elsewhere), &settings)
         .get(&format!("/functions/f/fetch?http://{}/", elsewhere.address));
     assert_eq!(reply.body, "sent: 302 Found");
 }
@@ -246,7 +299,7 @@ fn a_function_is_not_taken_elsewhere_by_a_redirect() {
 fn a_call_has_few_requests_open_at_once() {
     let api = api(DONE);
     let settings = format!(", allow_http: ['http://{}'], timeout: 20s", api.address);
-    let reply = Roundhouse::with("", &settings)
+    let reply = Roundhouse::with(&internal(&api), &settings)
         .get(&format!("/functions/f/fetch-many?http://{}/", api.address));
     // The others wait for their turn.
     assert_eq!((reply.status, reply.body.as_str()), (200, "30"));

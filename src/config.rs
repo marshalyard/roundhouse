@@ -70,6 +70,9 @@ pub struct Server {
     /// The most memory that a WebAssembly function may have for a call, in bytes.
     pub max_memory: usize,
     pub token: Option<String>,
+    /// What WebAssembly functions may call although it is not on the public internet, if it is in
+    /// their `allow_http` too.
+    pub allow_internal: Vec<Origin>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +180,8 @@ struct ServerFile {
     max_concurrency: Option<u32>,
     max_memory: Option<String>,
     auth: Option<AuthFile>,
+    #[serde(default)]
+    allow_internal: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -485,7 +490,12 @@ fn server(check: &mut Check, raw: ServerFile) -> Server {
     if max_memory > MOST_MEMORY {
         check.fail("server.max_memory", "must be at most 4GiB");
     }
+    let allow_internal = raw.allow_internal.iter();
+    let allow_internal = allow_internal
+        .filter_map(|raw| origin(check, "server.allow_internal", raw))
+        .collect();
     Server {
+        allow_internal,
         listen,
         max_request_size: check.value(
             "server.max_request_size",

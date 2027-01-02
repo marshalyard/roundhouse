@@ -141,7 +141,7 @@ fn an_event_is_tried_again_after_a_crash() {
         _ => DONE,
     });
     let (settings, path) = forwarding(&api);
-    let roundhouse = Roundhouse::with(TOKEN, &settings);
+    let roundhouse = Roundhouse::with(&(TOKEN.to_string() + &internal(&api)), &settings);
     let pointsman = Pointsman::to(&roundhouse.address, &path, "secret");
     pointsman.accept("1");
     eventually("the third attempt", || asked(&api, "1") == 3);
@@ -156,7 +156,7 @@ fn an_event_is_tried_again_after_a_crash() {
 fn an_event_that_a_function_refuses_is_a_dead_letter_at_once() {
     let api = api("HTTP/1.1 404 X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     let (settings, path) = forwarding(&api);
-    let roundhouse = Roundhouse::with(TOKEN, &settings);
+    let roundhouse = Roundhouse::with(&(TOKEN.to_string() + &internal(&api)), &settings);
     let pointsman = Pointsman::to(&roundhouse.address, &path, "secret");
     pointsman.accept("1");
     eventually("a dead letter", || pointsman.dead_letters().len() == 1);
@@ -181,7 +181,10 @@ fn events_sent_with_a_wrong_token_are_dead_letters() {
 fn more_events_than_a_function_takes_at_once_all_arrive() {
     let api = api(DONE);
     let (settings, path) = forwarding(&api);
-    let roundhouse = Roundhouse::with(TOKEN, &format!("{settings}, concurrency: 2"));
+    let roundhouse = Roundhouse::with(
+        &(TOKEN.to_string() + &internal(&api)),
+        &format!("{settings}, concurrency: 2"),
+    );
     let pointsman = Pointsman::to(&roundhouse.address, &path, "secret");
     let ids: Vec<_> = (0..12).map(|n| format!("burst-{n}")).collect();
     for id in &ids {
@@ -206,8 +209,13 @@ fn an_event_survives_roundhouse_being_killed_during_the_call() {
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = free.local_addr().unwrap().to_string();
     drop(free);
-    let yaml =
-        config(shared_storage(), TOKEN, &settings, function()).replace("127.0.0.1:0", &address);
+    let yaml = config(
+        shared_storage(),
+        &(TOKEN.to_string() + &internal(&api)),
+        &settings,
+        function(),
+    )
+    .replace("127.0.0.1:0", &address);
     let roundhouse = Roundhouse::run(&yaml);
     let pointsman = Pointsman::to(&address, &path, "secret");
     pointsman.accept("1");

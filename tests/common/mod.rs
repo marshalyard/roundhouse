@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use roundhouse::kept::sha256;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Builds a function in this repository and gives the path of its component. That is a copy: on macOS
 /// cargo replaces the file even if nothing changed, while another test program may be reading it.
@@ -268,6 +271,11 @@ pub struct Api {
 
 pub const DONE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
 
+/// Lets functions call `api`, which is on this machine, so its owner has to allow it.
+pub fn internal(api: &Api) -> String {
+    format!(", allow_internal: ['http://{}']", api.address)
+}
+
 /// Gives everyone `response`.
 pub fn api(response: &'static str) -> Api {
     api_that(move |_| {
@@ -451,4 +459,66 @@ fn send(mut to: impl Write, answer: &Answer) -> std::io::Result<()> {
         "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {length}\r\n{headers}\r\n"
     )?;
     to.write_all(&answer.body)
+}
+
+/// A server at `localhost` with a certificate that it made itself, which says `ok` to everyone.
+pub struct Tls {
+    pub origin: String,
+    dir: TempDir,
+}
+
+impl Tls {
+    pub fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let settings = "[req]\ndistinguished_name = name\nx509_extensions = more\nprompt = no\n\
+                        [name]\nCN = localhost\n[more]\nsubjectAltName = DNS:localhost\n";
+        std::fs::write(dir.path().join("settings"), settings).unwrap();
+        let made = Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            ])
+            .args([
+                "-config",
+                "settings",
+                "-keyout",
+                "key.pem",
+                "-out",
+                "certificate.pem",
+            ])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chain = CertificateDer::from_pem_file(dir.path().join("certificate.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.path().join("key.pem")).unwrap();
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![chain], key)
+            .unwrap();
+        let tls = Arc::new(tls);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let mut tls = rustls::ServerConnection::new(tls.clone()).unwrap();
+                let mut stream = rustls::Stream::new(&mut tls, &mut stream);
+                // Fails if the client does not trust us.
+                if stream.read(&mut [0; 4096]).is_ok() {
+                    let _ = stream.write_all(DONE.as_bytes());
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let origin = format!("https://localhost:{port}");
+        Self { origin, dir }
+    }
+
+    pub fn certificate(&self) -> PathBuf {
+        self.dir.path().join("certificate.pem")
+    }
 }

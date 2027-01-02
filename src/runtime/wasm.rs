@@ -31,7 +31,7 @@ use crate::config::{Code, Source, Storage};
 use crate::kept::{sha256, Use};
 use crate::registry::Fetcher;
 use compiled::Compiled;
-use outgoing::Outgoing;
+use outgoing::{Outgoing, Outside};
 use output::Output;
 
 /// How long a busy function runs before others get a turn.
@@ -55,16 +55,19 @@ pub struct Wasm {
     engine: Engine,
     compiled: Option<Compiled>,
     fetcher: Arc<Fetcher>,
+    outside: Arc<Outside>,
     /// Held while a function is compiled and started, for which there is room for one at a time.
     preparing: tokio::sync::Mutex<()>,
 }
 
 impl Wasm {
-    /// Compiled functions are kept under `storage`, if there is one.
+    /// Compiled functions are kept under `storage`, if there is one. What is in `internal` can be allowed
+    /// to functions although it is not on the public internet.
     pub fn new(
         room: Room,
         storage: Option<&Storage>,
         fetcher: Arc<Fetcher>,
+        internal: &[Origin],
     ) -> Result<Self, String> {
         // Every call can run while a function is prepared, which starts it once.
         let calls = room.calls + 1;
@@ -96,6 +99,7 @@ impl Wasm {
             engine,
             compiled: storage.map(Compiled::open).transpose()?,
             fetcher,
+            outside: Arc::new(Outside::new(internal).map_err(|problem| problem.to_string())?),
             preparing: tokio::sync::Mutex::default(),
         })
     }
@@ -162,6 +166,7 @@ impl Runtime for Wasm {
                 log: Log::new(about(&spec.name), &spec.secrets),
                 env: spec.env.clone().into_iter().collect(),
                 allow_http: spec.allow_http.as_slice().into(),
+                outside: self.outside.clone(),
                 limits: spec.limits,
                 _files: used,
             };
@@ -183,6 +188,7 @@ struct WasmFunction {
     env: Vec<(String, String)>,
     log: Log,
     allow_http: Arc<[Origin]>,
+    outside: Arc<Outside>,
     limits: Limits,
     /// Kept for as long as it is.
     _files: Vec<Use>,
@@ -218,7 +224,7 @@ impl WasmFunction {
         let state = State {
             wasi,
             http: WasiHttpCtx::new(),
-            outgoing: Outgoing::new(self.allow_http.clone(), output),
+            outgoing: Outgoing::new(self.allow_http.clone(), self.outside.clone(), output),
             table,
             memory: Memory {
                 used: 0,

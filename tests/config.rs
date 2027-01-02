@@ -107,6 +107,17 @@ fn allowed_addresses_match_exactly() {
 }
 
 #[test]
+fn the_owner_can_allow_internal_addresses() {
+    assert!(ok(MINIMAL).server.allow_internal.is_empty());
+    let with = |list: &str| format!("server: {{ allow_internal: [{list}] }}\nfunctions: {{}}");
+    let allowed = ok(&with("'http://printer.lan:8080'")).server.allow_internal;
+    assert_eq!(allowed, ["http://printer.lan:8080".parse().unwrap()]);
+    for wrong in ["10.0.0.0/8", "http://*.lan", "printer.lan"] {
+        refused(&with(&format!("'{wrong}'")), &["server.allow_internal"]);
+    }
+}
+
+#[test]
 fn only_whole_addresses_can_be_allowed() {
     for wrong in [
         "api.example",

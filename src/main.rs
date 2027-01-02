@@ -94,7 +94,12 @@ async fn prepare(
         let containers =
             turntable.map(|turntable| Containers::new(turntable.clone(), fetcher.clone(), !keep));
         let runtimes = Arc::new(Runtimes {
-            wasm: Wasm::new(room, storage, fetcher.clone())?,
+            wasm: Wasm::new(
+                room,
+                storage,
+                fetcher.clone(),
+                &config.server.allow_internal,
+            )?,
             containers,
             fetcher,
         });
@@ -323,6 +328,10 @@ async fn reload(
     let new = load(path)?;
     for (field, same) in [
         ("server.listen", new.server.listen == first.server.listen),
+        (
+            "server.allow_internal",
+            new.server.allow_internal == first.server.allow_internal,
+        ),
         ("storage.path", new.storage.path == first.storage.path),
         ("stationmaster", new.stationmaster == first.stationmaster),
         ("tracing", new.tracing == first.tracing),

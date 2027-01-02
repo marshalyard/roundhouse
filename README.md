@@ -293,7 +293,13 @@ and only the environment variables in its own `env`. What it prints is [logged](
 It can send HTTP requests only to the addresses in its `allow_http`, such as
 `https://api.example.com`. The scheme, host and port must all match, and there are no patterns. A
 redirect is given to the function and not followed. One call has at most 10 requests open at once;
-more wait. HTTPS works with public certificate authorities only, not with a private one.
+more wait. HTTPS works with the certificate authorities that the system trusts, as for registries.
+
+**The host has to be on the public internet.** One that leads to this machine, its network or another
+private one is refused, also if it is in `allow_http`, as whoever writes a function may not be who
+owns the machine. The owner can make exceptions in `server.allow_internal`. This checks addresses: a
+machine of yours that has a public one is as reachable as for everyone else. For functions in
+containers, the same list is in turntable's config.
 
 Compiled functions are kept in `storage.path` and run without being checked again, so nobody but
 roundhouse may write there. It refuses to start if the permissions let others. One that has not been
