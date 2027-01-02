@@ -93,6 +93,19 @@ caller can tell a `404` of roundhouse from one that the function gives. A functi
 
 A call is stopped when its caller disconnects, unless it runs in a container, where nothing can stop it.
 
+### Bit by bit
+
+The response is held until the function has ended well, so that whoever gets a `200` knows that nothing failed after it. A caller
+who would rather not wait sends `Roundhouse-Answer: stream`. Then status and headers come as soon as the function has set
+them, and the body as it is written.
+
+- **Something can still go wrong after the status.** The connection is then closed without the end that HTTP has, which a
+  client notices. The function's log says why.
+- **What goes wrong before it** is answered as above.
+- The stream keeps the call's place, and the function's `timeout` covers all of it. `max_response_size` does not count, as
+  nothing is held: if the caller reads slowly, the function waits.
+- Answers without a body, such as to `HEAD`, are not affected.
+
 ## Who may call
 
 Without `stationmaster` in the config, anyone who can reach roundhouse can call every function. A token

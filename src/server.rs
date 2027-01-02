@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use http::header::{HOST, RETRY_AFTER};
 use http::request::Parts;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
-use http_body_util::Full;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http_body_util::{Either, Full};
 use hyper::body::Incoming;
 use telegraph::access::Ask;
 use telegraph::guard::Guard;
@@ -25,6 +26,7 @@ use tokio::net::TcpListener;
 
 use crate::config;
 use crate::metrics::{Ended, Metrics};
+use crate::runtime::answer::{stream, Pieces, Sink};
 use crate::runtime::{about, CallError, Function, Ids, Limits, Runtime, Spec, Usage};
 use crate::used::Used;
 
@@ -34,6 +36,8 @@ const PATH: &str = "/functions/";
 const TOKEN: HeaderName = HeaderName::from_static("roundhouse-token");
 /// On every answer to a call that is not the function's, with the reason.
 const REFUSED: HeaderName = HeaderName::from_static("roundhouse-refused");
+/// With `stream`, the caller wants the answer as it comes, and knows that one can break off.
+const ANSWER: HeaderName = HeaderName::from_static("roundhouse-answer");
 const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 512;
@@ -261,13 +265,59 @@ impl Server {
         let state = self.state;
         serve(self.listener, MAX_CONNECTIONS, stop, move |request| {
             let state = state.clone();
-            async move { respond(&state, request).await }
+            async move { respond(state, request).await }
         })
         .await;
     }
 }
 
-async fn respond(state: &State, request: Request<Incoming>) -> Reply {
+/// Whole, or as it comes.
+type Answer = Response<Either<Full<Bytes>, Pieces>>;
+
+async fn respond(state: Arc<State>, mut request: Request<Incoming>) -> Answer {
+    let asked = request.headers_mut().remove(ANSWER);
+    // Nobody would read a body that says how the call ended.
+    if asked.is_none_or(|how| how != "stream") || request.method() == Method::HEAD {
+        return whole(&state, request, None).await.map(Either::Left);
+    }
+    let (sink, mut stream) = stream();
+    // On its own, as it goes on when the head has been answered.
+    let mut call = tokio::spawn(async move {
+        tokio::select! {
+            reply = whole(&state, request, Some(sink.clone())) => {
+                if reply.extensions().get::<FromFunction>().is_some() {
+                    sink.end().await;
+                }
+                Some(reply)
+            }
+            // The same as for other calls, which are dropped with their connection.
+            () = sink.left() => None,
+        }
+    });
+    let head = tokio::select! {
+        biased;
+        head = stream.head() => head,
+        ended = &mut call => return ended_early(ended),
+    };
+    let Some(mut head) = head else {
+        return ended_early(call.await);
+    };
+    head.headers_mut().remove(REFUSED);
+    let (head, ()) = head.into_parts();
+    Response::from_parts(head, Either::Right(stream.pieces()))
+}
+
+/// The answer to a call that ended before any of it was passed on.
+fn ended_early(ended: Result<Option<Reply>, tokio::task::JoinError>) -> Answer {
+    let reply = ended.ok().flatten();
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    let reply =
+        reply.unwrap_or_else(|| with(answer(status, "the call failed"), REFUSED, "crashed"));
+    reply.map(Either::Left)
+}
+
+/// Answers once the call is over. With `to`, the answer went there already, if there was one.
+async fn whole(state: &State, request: Request<Incoming>, to: Option<Arc<Sink>>) -> Reply {
     let metrics = || {
         let spans = state.tracer.counts();
         let loaded = state.loaded.get();
@@ -285,7 +335,7 @@ async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     let parent = request.headers().get(TRACEPARENT);
     let parent = parent.and_then(|v| Context::parse(v.to_str().ok()?));
     let mut span = state.tracer.start_span("call", Kind::Server, parent);
-    let (mut response, problem) = handle(state, request, &mut span).await;
+    let (mut response, problem) = handle(state, request, to, &mut span).await;
     // So that a caller can tell a 404 of ours from one that the function means for its own caller.
     if response.extensions().get::<FromFunction>().is_some() {
         response.headers_mut().remove(REFUSED);
@@ -307,6 +357,7 @@ async fn respond(state: &State, request: Request<Incoming>) -> Reply {
 async fn handle(
     state: &State,
     request: Request<Incoming>,
+    to: Option<Arc<Sink>>,
     span: &mut Option<Active>,
 ) -> (Reply, Option<String>) {
     // Held until the end, so that a reload changes nothing half way.
@@ -407,7 +458,7 @@ async fn handle(
     let (ended, response, problem) = match {
         hosted
             .function
-            .call(request, ids.clone(), call.usage.clone())
+            .call(request, ids.clone(), call.usage.clone(), to)
     }
     .await
     {
