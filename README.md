@@ -199,7 +199,9 @@ taken.
   caller leaves, the call goes on and keeps its place.
 - **Memory lasts from one call to the next,** unlike with WebAssembly, and nothing else does: files can only be written
   in `/tmp`, which is memory too. Two functions never share an instance.
-- **It can reach nobody.** A function with `allow_http` is refused until the gate can let such calls out.
+- **It can call only what is in its `allow_http`,** through turntable's gate, and only on the public internet. The gate is
+  its proxy, and environment variables such as `HTTPS_PROXY` say so. A program that ignores them reaches nothing. What is
+  refused is in the function's log. turntable 0.3.0 or later is needed for this.
 - **If turntable is away,** WebAssembly functions go on. Those in containers answer `503`, and `/readyz` says why.
 - **One roundhouse for each turntable.** A second one would end the instances of the first.
 

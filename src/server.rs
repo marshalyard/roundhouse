@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use http::header::{CONNECTION, HOST, RETRY_AFTER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE};
+use http::header::{HOST, RETRY_AFTER};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
@@ -18,7 +18,7 @@ use telegraph::guard::Guard;
 use telegraph::identity::{take, Name};
 use telegraph::live::Live;
 use telegraph::log::{self, Level};
-use telegraph::server::{answer, operate, read, same_token, serve, with, Reply};
+use telegraph::server::{answer, operate, read, remove_hops, same_token, serve, with, Reply};
 use telegraph::tenant::{key, split_path};
 use telegraph::trace::{self, Active, Context, Kind, Tracer};
 use tokio::net::TcpListener;
@@ -37,17 +37,6 @@ const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// Further connections wait to be accepted.
 const MAX_CONNECTIONS: usize = 512;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
-/// About one connection, so they end here and mean nothing to the function.
-pub(crate) const HOP_BY_HOP: [HeaderName; 7] = [
-    CONNECTION,
-    TE,
-    TRAILER,
-    TRANSFER_ENCODING,
-    UPGRADE,
-    HeaderName::from_static("keep-alive"),
-    HeaderName::from_static("proxy-connection"),
-];
-
 /// Says why functions cannot be called, if something is in the way.
 pub type Ready = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -389,9 +378,8 @@ async fn handle(
     };
     head.uri = uri;
     head.headers.remove(TOKEN);
-    for name in HOP_BY_HOP {
-        head.headers.remove(name);
-    }
+    // They end here and mean nothing to the function.
+    remove_hops(&mut head.headers);
     // Only HTTP/1.0 clients leave it out, and a function always has a host to read.
     let host = head.headers.entry(HOST);
     host.or_insert(HeaderValue::from_static("localhost"));

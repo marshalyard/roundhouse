@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use http::Uri;
 use serde::Deserialize;
 use telegraph::config::{
     address, duration, parse, size, Check, LogbookFile, SignalboxFile, StationmasterFile,
@@ -13,6 +12,7 @@ use telegraph::config::{
 pub use telegraph::config::{Errors, Logbook, Tracing};
 use telegraph::guard::{component, Settings};
 use telegraph::identity::Name;
+use telegraph::outside::Origin;
 use telegraph::tenant::{check_name, key, DEFAULT};
 
 use crate::registry::{digits, Reference};
@@ -86,35 +86,6 @@ pub struct Function {
     pub concurrency: u32,
     /// Where it may send HTTP requests.
     pub allow_http: Vec<Origin>,
-}
-
-/// The part of a URL that says which server it is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
-    https: bool,
-    host: String,
-    port: u16,
-}
-
-impl Origin {
-    /// `None` if `uri` is not a plain `http` or `https` address.
-    pub fn of(uri: &Uri) -> Option<Self> {
-        let https = match uri.scheme_str()? {
-            "https" => true,
-            "http" => false,
-            _ => return None,
-        };
-        let authority = uri.authority()?;
-        // `a@b` is for `b`, but not everything that reads it may agree.
-        if authority.as_str().contains('@') {
-            return None;
-        }
-        Some(Self {
-            https,
-            host: authority.host().to_ascii_lowercase(),
-            port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
-        })
-    }
 }
 
 /// What to run, and so which runtime runs it.
@@ -555,19 +526,10 @@ fn limits(check: &mut Check, at: &str, raw: LimitsFile, base: Limits) -> Limits 
 
 fn origin(check: &mut Check, field: &str, raw: &str) -> Option<Origin> {
     let text = check.text(field, raw)?;
-    let uri: Option<Uri> = text.parse().ok();
-    let origin = uri.and_then(|uri| {
-        let origin = Origin::of(&uri)?;
-        // A path or a pattern would look like it limits or widens what is allowed.
-        let plain = |c: char| c.is_ascii_alphanumeric() || "-._:[]".contains(c);
-        let whole = uri.path() == "/" && uri.query().is_none();
-        (whole && origin.host.chars().all(plain)).then_some(origin)
-    });
-    if origin.is_none() {
-        let problem = format!("`{raw}` is not an address such as https://api.example.com");
-        check.fail(field, &problem);
-    }
-    origin
+    let origin = text.parse();
+    // As it was written, as it may come from a variable.
+    let problem = format!("`{raw}` is not an address such as https://api.example.com");
+    origin.map_err(|_: String| check.fail(field, &problem)).ok()
 }
 
 /// What the rest of the file says for every function.
@@ -626,10 +588,6 @@ fn function(
             }
             if limits.memory < LEAST_CONTAINER {
                 check.fail(&memory, "must be at least 16MiB for a container");
-            }
-            if !raw.allow_http.is_empty() {
-                let problem = "is not possible for a container yet; it can reach nobody";
-                check.fail(&format!("{at}.allow_http"), problem);
             }
             for name in env.keys() {
                 let field = format!("{at}.env.{name}");

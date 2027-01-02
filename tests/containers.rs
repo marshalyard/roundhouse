@@ -611,3 +611,65 @@ fn what_is_kept_says_nothing_else() {
     let files = std::fs::read_dir(code).unwrap().count();
     assert_eq!(files, 1, "only what the registry said about the image");
 }
+
+#[test]
+fn turntable_is_told_what_a_function_may_call() {
+    let test = Test::new(hello);
+    let more = ", allow_http: ['https://API.example.com:443', 'http://b.example:8080']";
+    let roundhouse = test.run(more);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    let list = json!(["https://api.example.com", "http://b.example:8080"]);
+    assert_eq!(test.yard.ask(0)["allow_http"], list);
+
+    // Without any, nothing is said of it.
+    let test = Test::new(hello);
+    assert_eq!(test.run("").get(CALL).status, 200);
+    assert_eq!(test.yard.ask(0).get("allow_http"), None);
+}
+
+/// The gate knows addresses only. Whose they are is known here.
+#[test]
+fn what_the_gate_refuses_is_in_the_log_of_the_function() {
+    let test = Test::new(hello);
+    // A program may call out before we know that it was started.
+    *test.yard.early.lock().unwrap() = Some("refused a request to http://early.example".into());
+    let component = test.registry.reference(&test.digest);
+    let other = format!("  g: {{ runtime: container, component: '{component}' }}\n");
+    let roundhouse = Roundhouse::run(&(test.config("") + &other));
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(roundhouse.get("/functions/g").status, 200);
+    let said = |text: &str| eventually(text, || roundhouse.says(text));
+    said("function/f level=error: refused a request to http://early.example");
+    said("function/g level=error: refused a request to http://early.example");
+    test.yard
+        .refuse(1, "refused a request to http://one.example");
+    said("function/g level=error: refused a request to http://one.example");
+    test.yard
+        .refuse(0, "refused a request to http://two.example");
+    said("function/f level=error: refused a request to http://two.example");
+    // Of someone who is not there.
+    test.yard
+        .refuse(7, "refused a request to http://nobody.example");
+
+    // The gate was started again.
+    test.yard.hang_up();
+    test.yard
+        .refuse(0, "refused a request to http://three.example");
+    said("function/f level=error: refused a request to http://three.example");
+    assert!(!roundhouse.says("function/f level=error: refused a request to http://one.example"));
+    assert!(!roundhouse.says("nobody.example"));
+}
+
+/// A function that tries again and again must not fill the log.
+#[test]
+fn only_so_many_refusals_are_logged() {
+    let test = Test::new(hello);
+    let roundhouse = test.run("");
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    let long = "x".repeat(10_000);
+    for _ in 0..40 {
+        test.yard.refuse(0, &long);
+    }
+    let end = "it printed too much";
+    eventually(end, || roundhouse.says(end));
+}

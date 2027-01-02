@@ -3,10 +3,11 @@
 //!
 //! turntable alone decides what an instance may do. Here is only when there is one.
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use telegraph::client::{describe, once};
 use telegraph::{info, warn};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
@@ -37,6 +38,9 @@ const FETCHING: Duration = Duration::from_millis(250);
 const KNOCK: Duration = Duration::from_millis(100);
 /// How long the gate may take after the time that it was given: for its last try, and a bit.
 const LAST_TRY: Duration = Duration::from_millis(1500);
+/// How long what the gate refused waits for its instance to be known.
+const EARLY: Duration = Duration::from_secs(5);
+const MOST_EARLY: usize = 64;
 /// A longer answer of the gate is not one.
 const LONGEST_LINE: usize = 512;
 
@@ -81,7 +85,19 @@ pub struct Started {
     pub address: String,
 }
 
+/// Gets what the gate refused one instance.
+type Listener = Box<dyn FnMut(&str) + Send>;
+
+#[derive(Default)]
+struct Refusals {
+    /// By the address of the instance, with its ID, as another can get the address later.
+    listeners: HashMap<String, (String, Listener)>,
+    /// Of addresses that nobody has yet: a program can call out before we know that it was started.
+    early: VecDeque<(Instant, String, String)>,
+}
+
 pub struct Turntable {
+    refusals: Mutex<Refusals>,
     settings: config::Turntable,
     session: tokio::sync::Mutex<Option<Arc<Session>>>,
     /// Why no function can run in a container at the moment, if none can.
@@ -93,6 +109,7 @@ pub struct Turntable {
 impl Turntable {
     pub fn new(settings: config::Turntable) -> Arc<Self> {
         Arc::new(Self {
+            refusals: Mutex::default(),
             settings,
             session: tokio::sync::Mutex::default(),
             trouble: Mutex::default(),
@@ -310,6 +327,67 @@ impl Turntable {
             .await;
             self.look().await;
         }
+    }
+
+    fn refusals(&self) -> MutexGuard<'_, Refusals> {
+        self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has `listener` get what the gate refuses the instance `id`, which has this address.
+    pub fn tell(&self, address: &str, id: &str, mut listener: impl FnMut(&str) + Send + 'static) {
+        let mut refusals = self.refusals();
+        refusals.early.retain(|(when, whose, refusal)| {
+            let its = whose == address && when.elapsed() < EARLY;
+            if its {
+                listener(refusal);
+            }
+            !its
+        });
+        let listener = (id.to_string(), Box::new(listener) as Listener);
+        refusals.listeners.insert(address.into(), listener);
+    }
+
+    pub fn tell_no_more(&self, address: &str, id: &str) {
+        let mut refusals = self.refusals();
+        let found = refusals.listeners.get(address);
+        if found.is_some_and(|(whose, _)| whose == id) {
+            refusals.listeners.remove(address);
+        }
+    }
+
+    /// Passes on what the gate refuses, for as long as it runs.
+    pub async fn hear(self: Arc<Self>) {
+        loop {
+            // That the gate is away is said by `look`.
+            let _ = self.listen().await;
+            sleep(SOON).await;
+        }
+    }
+
+    async fn listen(&self) -> io::Result<()> {
+        let mut stream = UnixStream::connect(&self.settings.gate).await?;
+        stream.write_all(b"refusals\n").await?;
+        let mut lines = BufReader::new(stream).lines();
+        // An older gate does not know this, and says so.
+        if lines.next_line().await?.as_deref() != Some("ok") {
+            return Ok(());
+        }
+        while let Some(line) = lines.next_line().await? {
+            let Some((address, refusal)) = line.split_once(' ') else {
+                continue;
+            };
+            let mut refusals = self.refusals();
+            if let Some((_, listener)) = refusals.listeners.get_mut(address) {
+                listener(refusal);
+                continue;
+            }
+            if refusals.early.len() == MOST_EARLY {
+                refusals.early.pop_front();
+            }
+            let early = (Instant::now(), address.into(), refusal.into());
+            refusals.early.push_back(early);
+        }
+        Ok(())
     }
 
     /// What was in the way when it was last looked.

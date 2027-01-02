@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use telegraph::outside::Origin;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store,
@@ -26,7 +27,7 @@ use wasmtime_wasi_http::{Error, WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use super::output::Log;
 use super::{about, CallError, Function, Ids, Limits, Runtime, Spec, Task, Usage};
-use crate::config::{Code, Origin, Source, Storage};
+use crate::config::{Code, Source, Storage};
 use crate::kept::{sha256, Use};
 use crate::registry::Fetcher;
 use compiled::Compiled;

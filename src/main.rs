@@ -208,6 +208,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             turntable.look().await;
             // Also while images are fetched, which can take longer than turntable waits for us.
             tokio::spawn(turntable.clone().follow());
+            tokio::spawn(turntable.clone().hear());
         }
         prepare(&config, true, me.clone(), turntable.as_ref(), None).await
     };

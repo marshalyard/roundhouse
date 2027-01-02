@@ -11,11 +11,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CONNECTION, EXPECT};
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Version};
+use http::{HeaderValue, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use serde_json::{json, Value};
 use telegraph::client::{describe, once};
 use telegraph::log::Level;
+use telegraph::outside::Origin;
+use telegraph::server::remove_hops;
 use telegraph::tenant::parts;
 use telegraph::warn;
 use tokio::net::UnixStream;
@@ -28,7 +30,6 @@ use super::{about, CallError, Function, Ids, Instances, Limits, Runtime, Spec, T
 use crate::config::{Container, Source};
 use crate::kept::Use;
 use crate::registry::{Fetcher, Reference};
-use crate::server::HOP_BY_HOP;
 use crate::turntable::{ending, Problem, Started, Turntable};
 
 /// The most that is logged of one instance in a minute. The rest is dropped.
@@ -109,6 +110,7 @@ impl Runtime for Containers {
                 digest,
                 settings: settings.clone(),
                 env: spec.env.clone(),
+                allow_http: spec.allow_http.clone(),
                 limits: spec.limits,
                 inside: Mutex::new(Inside {
                     pool: Pool::new(pool::Limits {
@@ -169,6 +171,7 @@ struct Shared {
     digest: String,
     settings: Container,
     env: BTreeMap<String, String>,
+    allow_http: Vec<Origin>,
     limits: Limits,
     inside: Mutex<Inside>,
     /// Kept for as long as it is.
@@ -527,11 +530,15 @@ impl Shared {
 
     async fn start(&self) -> Result<Started, Problem> {
         let (tenant, function) = parts(&self.name);
-        let wanted = json!({
+        let mut wanted = json!({
             "tenant": tenant, "function": function, "image": self.digest,
             "command": self.settings.command, "env": self.env,
             "port": self.settings.port, "memory": self.limits.memory,
         });
+        if !self.allow_http.is_empty() {
+            let origins = self.allow_http.iter().map(Origin::to_string);
+            wanted["allow_http"] = Value::from_iter(origins);
+        }
         let mut fetched = false;
         loop {
             match self.turntable.start(&wanted).await {
@@ -567,9 +574,16 @@ impl Shared {
             turntable: self.turntable.clone(),
             log: self.log.clone(),
             id: instance.id.clone(),
+            address: instance.address.clone(),
             over: instance.over.clone(),
             let_go: instance.let_go.clone(),
         };
+        // Before anything else can happen, as it may be calling out already.
+        let (log, mut minute) = (self.log.clone(), Minute::new());
+        self.turntable
+            .tell(&instance.address, &instance.id, move |refusal| {
+                minute.write(&log, refusal, Some(Level::Error));
+            });
         tokio::spawn(follower.run());
         instance
     }
@@ -689,31 +703,13 @@ async fn answer(
     }
 }
 
-fn remove_hops(headers: &mut HeaderMap) {
-    let named: Vec<String> = headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
-        .collect();
-    for name in named {
-        // Without its length, the answer to a `HEAD` would say less, and nobody else may name it.
-        if name != "content-length" {
-            headers.remove(name.as_str());
-        }
-    }
-    for name in HOP_BY_HOP {
-        headers.remove(name);
-    }
-}
-
 /// Reads what one instance writes, and learns from it when it ends.
 struct Follower {
     shared: Weak<Shared>,
     turntable: Arc<Turntable>,
     log: Log,
     id: String,
+    address: String,
     over: Arc<watch::Sender<Option<String>>>,
     let_go: Arc<AtomicBool>,
 }
@@ -730,6 +726,7 @@ impl Follower {
                 Err(Problem::Refused(..)) => break "it was removed".into(),
             }
         };
+        self.turntable.tell_no_more(&self.address, &self.id);
         let sudden = !self.let_go.load(Ordering::Relaxed);
         if let Some(shared) = self.shared.upgrade().filter(|_| sudden) {
             // One that was still starting is not there yet, and whoever started it says so.
@@ -764,7 +761,7 @@ impl Follower {
                 }
                 *seen += 1;
                 if let Some(text) = line["text"].as_str() {
-                    minute.write(&self.log, text);
+                    minute.write(&self.log, text, None);
                 }
             }
         }
@@ -789,7 +786,7 @@ impl Minute {
         }
     }
 
-    fn write(&mut self, log: &Log, text: &str) {
+    fn write(&mut self, log: &Log, text: &str, level: Option<Level>) {
         if self.began.elapsed() > MINUTE {
             if self.dropped > 0 {
                 let note = format!("({} lines were not shown)", self.dropped);
@@ -799,7 +796,7 @@ impl Minute {
         }
         if self.dropped == 0 && text.len() <= self.left {
             self.left -= text.len();
-            log.write(text.as_bytes(), None, None);
+            log.write(text.as_bytes(), level, None);
             return;
         }
         if self.dropped == 0 {

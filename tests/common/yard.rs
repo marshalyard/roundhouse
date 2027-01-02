@@ -31,6 +31,8 @@ struct Seen {
     fetched: Vec<Value>,
     /// By when they were started.
     instances: Vec<Instance>,
+    /// Who wants to hear what the gate refuses.
+    listeners: Vec<UnixStream>,
 }
 
 #[derive(Clone)]
@@ -46,6 +48,8 @@ pub struct Yard {
     pub calls: Arc<AtomicUsize>,
     /// How many instances there may be.
     pub room: Arc<AtomicUsize>,
+    /// What each instance is refused while it is started, if anything.
+    pub early: Arc<Mutex<Option<String>>>,
     application: Arc<Application>,
 }
 
@@ -105,6 +109,7 @@ impl Yard {
             fails: Arc::default(),
             calls: Arc::default(),
             room: Arc::new(AtomicUsize::new(99)),
+            early: Arc::default(),
             application: Arc::new(application),
         }
     }
@@ -180,6 +185,25 @@ impl Yard {
         self.seen.lock().unwrap().instances[number].lines.push(line);
     }
 
+    /// Says that the gate refused instance `number` something, once somebody listens.
+    pub fn refuse(&self, number: usize, text: &str) {
+        poll("a listener", || {
+            let seen = self.seen.lock().unwrap();
+            let mut sent = false;
+            for mut listener in &seen.listeners {
+                sent |= writeln!(listener, "10.213.0.{number} {text}").is_ok();
+            }
+            sent.then_some(())
+        });
+    }
+
+    /// As when the gate starts again.
+    pub fn hang_up(&self) {
+        for listener in self.seen.lock().unwrap().listeners.drain(..) {
+            listener.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+    }
+
     pub fn end(&self, number: usize, how: Value) {
         self.seen.lock().unwrap().instances[number].ended = Some(how);
     }
@@ -193,6 +217,11 @@ impl Yard {
         let line = String::from_utf8(line).unwrap();
         // Someone who only looks whether the gate is there.
         if line.is_empty() {
+            return;
+        }
+        if line == "refusals" {
+            stream.write_all(b"ok\n").unwrap();
+            self.seen.lock().unwrap().listeners.push(stream);
             return;
         }
         let parts: Vec<&str> = line.split(' ').collect();
@@ -302,6 +331,12 @@ impl Yard {
                 ask: said,
                 ..Instance::default()
             });
+            drop(seen);
+            let early = self.early.lock().unwrap().clone();
+            if let Some(text) = early {
+                self.refuse(number, &text);
+                std::thread::sleep(Duration::from_millis(100));
+            }
             let started =
                 json!({"id": format!("{number:016x}"), "address": format!("10.213.0.{number}")});
             return (201, started.to_string());

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use roundhouse::config::{load, Code, Config, Origin, Source};
+use roundhouse::config::{load, Code, Config, Source};
+use telegraph::outside::Origin;
 
 fn env(name: &str) -> Option<String> {
     (name == "TOKEN").then(|| "secret".to_string())
@@ -398,9 +399,8 @@ fn a_container_that_cannot_be_is_refused() {
         (", memory: 8MiB", "functions.a.memory"),
         (", env: { PORT: '1' }", "functions.a.env.PORT"),
         (", env: { a-b: '1' }", "functions.a.env.a-b"),
-        // Its network has no way out yet, and it must not look as if it had.
         (
-            ", allow_http: ['https://api.example.com']",
+            ", allow_http: ['https://*.example.com']",
             "functions.a.allow_http",
         ),
     ] {

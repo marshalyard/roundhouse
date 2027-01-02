@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use http::{Request, Response};
 use http_body_util::BodyExt;
+use telegraph::outside::Origin;
 use tokio::sync::Semaphore;
 use wasmtime_wasi_http::{default_send_request, Error, RequestOptions, WasiBody, WasiHttpHooks};
 
 use super::output::Output;
-use crate::config::Origin;
 
 /// The most requests that one call has open at once, as each takes up a file of the process. More
 /// wait for their turn.

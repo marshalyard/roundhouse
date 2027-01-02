@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{Request, Response};
 use telegraph::log::{Level, Line};
+use telegraph::outside::Origin;
 use telegraph::tenant;
 
-use crate::config::{Origin, Source};
+use crate::config::Source;
 use crate::registry::Fetcher;
 use container::Containers;
 use wasm::Wasm;

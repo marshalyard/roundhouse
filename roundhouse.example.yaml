@@ -49,6 +49,7 @@ functions:
   # shop-api:
   #   runtime: container
   #   component: "goodshed.example/shop/api@sha256:9c1e..."
+  #   allow_http: ["https://api.example.com"]  # needs turntable 0.3.0
   #   container:
   #     port: 8080              # it gets this as PORT too
   #     per_instance: 1         # calls at once

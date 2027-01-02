@@ -9,9 +9,11 @@ if [ -z "$image" ]; then
   image=roundhouse:test
   docker build -q -t "$image" . >/dev/null
 fi
-turntable=ghcr.io/marshalyard/turntable:0.2.0
+turntable=ghcr.io/marshalyard/turntable:0.3.0
 # For several processors, so the right one has to be chosen.
 function=traefik/whoami:v1.11.0
+# It has a program that calls others.
+caller=busybox:1.37
 
 name=roundhouse-yard
 work=$(mktemp -d)
@@ -37,21 +39,25 @@ fail() {
 
 # The platform's own network, where the registry has a name. The engine finds it at an address.
 docker network create $name >/dev/null
-docker network create --internal $name-gate >/dev/null
+docker network create $name-gate >/dev/null
 docker run -d --name $name-registry --network $name --network-alias registry -p 127.0.0.1:5000:5000 \
   registry:3 >/dev/null
+# It is also what a function may call, as the owner allows it.
+docker network connect --alias api $name-gate $name-registry
 for _ in $(seq 50); do
   curl -sf http://127.0.0.1:5000/v2/ >/dev/null && break
   sleep 0.2
 done
 docker buildx imagetools create -t 127.0.0.1:5000/shop/who:v1 "$function" >/dev/null 2>&1
+docker buildx imagetools create -t 127.0.0.1:5000/shop/caller:v1 "$caller" >/dev/null 2>&1
+caller=$(docker buildx imagetools inspect 127.0.0.1:5000/shop/caller:v1 --format '{{.Manifest.Digest}}')
 digest=$(docker buildx imagetools inspect 127.0.0.1:5000/shop/who:v1 --format '{{.Manifest.Digest}}')
 
 cat >"$work/turntable.yaml" <<YAML
 name: $name
 registries: { "registry:5000": "127.0.0.1:5000" }
 networks: 10.216.0.0/16
-gate: { container: $name-gate }
+gate: { container: $name-gate, allow_internal: ["http://api:5000"] }
 YAML
 cat >"$work/config.yaml" <<YAML
 turntable: {}
@@ -67,6 +73,20 @@ functions:
     runtime: container
     component: registry:5000/shop/who@$digest
     container: { command: ["--no-such-flag"] }
+  caller:
+    runtime: container
+    component: registry:5000/shop/caller@$caller
+    allow_http: ["http://api:5000", "http://$name-registry:5000"]
+    container:
+      command:
+        - sh
+        - -c
+        - |
+          mkdir /tmp/www
+          for url in http://api:5000/v2/ http://$name-registry:5000/v2/ http://other.example/; do
+            wget -T 3 -qO- \$url >>/tmp/www/index.html || echo no >>/tmp/www/index.html
+          done
+          exec httpd -f -p \$PORT -h /tmp/www
 YAML
 chmod 755 "$work"
 chmod 644 "$work/"*
@@ -152,6 +172,13 @@ for _ in 1 2 3; do
   empty
 done | sort -n >"$work/cold"
 cold=$(sed -n 2p "$work/cold")
+
+# It calls what it may, and nothing else, even if it is allowed something internal.
+read -r status _ < <(call "$url/functions/caller")
+[ "$status" = 200 ] || fail "a function that calls others got $status"
+[ "$(tr -d '\n' <"$work/answer")" = "{}nono" ] || fail "it called others, and got $(cat "$work/answer")"
+logged "function/caller level=error: refused a request to http://$name-registry:5000, as it is not" || fail "no word of what is internal"
+logged "function/caller level=error: refused a request to http://other.example, which is not" || fail "no word of what is not allowed"
 
 memory=$(docker stats --no-stream --format '{{.MemUsage}}' $name)
 docker stop -t 30 $name >/dev/null
