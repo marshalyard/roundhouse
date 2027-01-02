@@ -164,6 +164,11 @@ impl<I: Clone, W> Pool<I, W> {
         gone.map(|one| one.instance).collect()
     }
 
+    /// Those that take calls.
+    pub fn all(&self) -> impl Iterator<Item = &I> {
+        self.members.iter().map(|one| &one.instance)
+    }
+
     /// Since when the one has been idle that has been for the longest.
     pub fn idle_since(&self) -> Option<Instant> {
         let idle = self.members.iter().filter(|one| one.calls == 0);

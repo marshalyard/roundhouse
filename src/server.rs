@@ -25,7 +25,8 @@ use tokio::net::TcpListener;
 
 use crate::config;
 use crate::metrics::{Ended, Metrics};
-use crate::runtime::{about, CallError, Function, Ids, Limits, Runtime, Spec};
+use crate::runtime::{about, CallError, Function, Ids, Limits, Runtime, Spec, Usage};
+use crate::used::Used;
 
 /// Functions are called at this followed by their name. Those of a tenant have it before this.
 const PATH: &str = "/functions/";
@@ -173,8 +174,14 @@ pub struct State {
 }
 
 impl State {
-    fn new(loaded: Loaded, tracer: Tracer, guard: Option<Guard>, ready: Ready) -> Self {
-        let metrics = Metrics::default();
+    fn new(
+        loaded: Loaded,
+        tracer: Tracer,
+        guard: Option<Guard>,
+        ready: Ready,
+        used: Arc<Used>,
+    ) -> Self {
+        let metrics = Metrics::new(used);
         show(&metrics, &loaded);
         Self {
             loaded: Live::new(loaded),
@@ -232,9 +239,10 @@ impl Server {
         tracer: Tracer,
         guard: Option<Guard>,
         ready: Ready,
+        used: Arc<Used>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(loaded.config.listen).await?;
-        let state = Arc::new(State::new(loaded, tracer, guard, ready));
+        let state = Arc::new(State::new(loaded, tracer, guard, ready, used));
         Ok(Self { listener, state })
     }
 
@@ -392,6 +400,9 @@ async fn handle(
         event: event.map(String::from),
     });
     let mut call = state.metrics.start(&name);
+    if let Some(span) = &span {
+        call.usage = Arc::new(Usage::traced(state.tracer.clone(), span.context()));
+    }
     let request = Request::from_parts(head, body);
     let (ended, response, problem) = match {
         hosted

@@ -15,17 +15,7 @@ use tempfile::TempDir;
 use common::yard::{by, reply, Yard};
 use common::*;
 
-const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
-const LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const CALL: &str = "/functions/f";
-
-/// An image for one processor.
-fn image(registry: &Registry, name: &str) -> String {
-    let image = json!({"schemaVersion": 2, "mediaType": IMAGE, "about": name,
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json"},
-        "layers": [{"mediaType": LAYER, "digest": format!("sha256:{}", "1".repeat(64)), "size": 5}]});
-    registry.put("manifests", image.to_string().as_bytes())
-}
 
 struct Test {
     yard: Yard,
@@ -290,7 +280,7 @@ fn one_that_ends_at_once_is_not_waited_for() {
     not_started(&read(call));
     assert!(began.elapsed() < Duration::from_secs(5));
     eventually("it is logged", || {
-        roundhouse.says("roundhouse:default:function/f: no config found")
+        roundhouse.says("roundhouse:default:function/f instance=0000000000000000: no config found")
     });
     eventually("it is logged", || roundhouse.says("it ended with code 3"));
 }
@@ -611,7 +601,7 @@ fn its_output_is_logged_without_secrets_and_with_a_limit() {
     assert_eq!(roundhouse.get(CALL).status, 200);
     test.yard.say(0, "the key is correct-horse");
     eventually("its line", || {
-        roundhouse.says("roundhouse:default:function/f: the key is ***")
+        roundhouse.says("roundhouse:default:function/f instance=0000000000000000: the key is ***")
     });
     let long = "y".repeat(1000);
     for _ in 0..400 {
@@ -621,6 +611,52 @@ fn its_output_is_logged_without_secrets_and_with_a_limit() {
     let lines = roundhouse.lines.lock().unwrap();
     let shown = lines.iter().filter(|line| line.ends_with(&long)).count();
     assert!((100..300).contains(&shown), "{shown}");
+}
+
+/// A slow start looks like a slow function otherwise.
+#[test]
+fn a_wait_is_a_span_of_its_own() {
+    let collector = api(DONE);
+    let test = Test::new(hello);
+    let tracing = format!(
+        "tracing: {{ endpoint: 'http://{}/v1/traces', sample: 1 }}\n",
+        collector.address
+    );
+    let mut roundhouse = Roundhouse::run(&(tracing + &test.config("")));
+    // Only the first has to wait.
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    *test.yard.refuses.lock().unwrap() = Some((422, "no such user".into()));
+    test.yard.end_session();
+    eventually("it is gone", || {
+        roundhouse
+            .metrics()
+            .contains(r#"roundhouse_instances{tenant="default",function="f",state="idle"} 0"#)
+    });
+    assert_eq!(roundhouse.get(CALL).status, 503);
+    roundhouse.signal("-TERM");
+    roundhouse.child.wait().unwrap();
+    let bodies = collector.bodies.lock().unwrap();
+    let spans: Vec<Value> = bodies
+        .iter()
+        .flat_map(|body| {
+            let batch: Value = serde_json::from_str(body).unwrap();
+            let spans = &batch["resourceSpans"][0]["scopeSpans"][0]["spans"];
+            spans.as_array().unwrap().clone()
+        })
+        .collect();
+    let named =
+        |name: &str| -> Vec<&Value> { spans.iter().filter(|span| span["name"] == name).collect() };
+    let (calls, waits) = (named("call f"), named("wait"));
+    assert_eq!((calls.len(), waits.len()), (3, 2), "{spans:?}");
+    for wait in &waits {
+        let of = calls.iter().find(|c| c["spanId"] == wait["parentSpanId"]);
+        assert_eq!(of.unwrap()["traceId"], wait["traceId"]);
+        assert_eq!(wait["kind"], 1);
+    }
+    assert_eq!(waits[0]["status"], Value::Null);
+    let problem = waits[1]["status"]["message"].as_str().unwrap();
+    assert!(problem.contains("no such user"), "{problem}");
 }
 
 #[test]
@@ -659,14 +695,18 @@ fn what_the_gate_refuses_is_in_the_log_of_the_function() {
     assert_eq!(roundhouse.get(CALL).status, 200);
     assert_eq!(roundhouse.get("/functions/g").status, 200);
     let said = |text: &str| eventually(text, || roundhouse.says(text));
-    said("function/f level=error: refused a request to http://early.example");
-    said("function/g level=error: refused a request to http://early.example");
+    said("function/f level=error instance=0000000000000000: refused a request to http://early.example");
+    said("function/g level=error instance=0000000000000001: refused a request to http://early.example");
     test.yard
         .refuse(1, "refused a request to http://one.example");
-    said("function/g level=error: refused a request to http://one.example");
+    said(
+        "function/g level=error instance=0000000000000001: refused a request to http://one.example",
+    );
     test.yard
         .refuse(0, "refused a request to http://two.example");
-    said("function/f level=error: refused a request to http://two.example");
+    said(
+        "function/f level=error instance=0000000000000000: refused a request to http://two.example",
+    );
     // Of someone who is not there.
     test.yard
         .refuse(7, "refused a request to http://nobody.example");
@@ -675,8 +715,10 @@ fn what_the_gate_refuses_is_in_the_log_of_the_function() {
     test.yard.hang_up();
     test.yard
         .refuse(0, "refused a request to http://three.example");
-    said("function/f level=error: refused a request to http://three.example");
-    assert!(!roundhouse.says("function/f level=error: refused a request to http://one.example"));
+    said("function/f level=error instance=0000000000000000: refused a request to http://three.example");
+    assert!(!roundhouse.says(
+        "function/f level=error instance=0000000000000000: refused a request to http://one.example"
+    ));
     assert!(!roundhouse.says("nobody.example"));
 }
 

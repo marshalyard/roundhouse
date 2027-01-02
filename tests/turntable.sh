@@ -147,7 +147,7 @@ read -r status _ < <(call "$url/functions/who")
 
 read -r status _ < <(call "$url/functions/lost")
 [ "$status" = 503 ] || fail "a function that cannot start got $status"
-logged "function/lost: .*flag" || fail "the log does not have its output"
+logged "function/lost instance=[0-9a-f]*: .*flag" || fail "the log does not have its output"
 
 # Four at once need four, and when nobody calls there are none.
 empty() {
@@ -177,8 +177,8 @@ cold=$(sed -n 2p "$work/cold")
 read -r status _ < <(call "$url/functions/caller")
 [ "$status" = 200 ] || fail "a function that calls others got $status"
 [ "$(tr -d '\n' <"$work/answer")" = "{}nono" ] || fail "it called others, and got $(cat "$work/answer")"
-logged "function/caller level=error: refused a request to http://$name-registry:5000, as it is not" || fail "no word of what is internal"
-logged "function/caller level=error: refused a request to http://other.example, which is not" || fail "no word of what is not allowed"
+logged "function/caller level=error instance=[0-9a-f]*: refused a request to http://$name-registry:5000, as it is not" || fail "no word of what is internal"
+logged "function/caller level=error instance=[0-9a-f]*: refused a request to http://other.example, which is not" || fail "no word of what is not allowed"
 
 memory=$(docker stats --no-stream --format '{{.MemUsage}}' $name)
 docker stop -t 30 $name >/dev/null

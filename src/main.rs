@@ -23,6 +23,7 @@ use roundhouse::runtime::{Runtime, Runtimes};
 use roundhouse::server::{Hosted, Loaded, Ready, Server, State};
 use roundhouse::signalbox::Told;
 use roundhouse::turntable::Turntable;
+use roundhouse::used::Used;
 
 const USAGE: &str = "usage: roundhouse run <config.yaml> | roundhouse check <config.yaml> | roundhouse --version | roundhouse --help";
 
@@ -130,7 +131,8 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn check(path: &str) -> Result<(), String> {
     let config = load(path)?;
-    let turntable = config.turntable.clone().map(Turntable::new);
+    let turntable = config.turntable.clone();
+    let turntable = turntable.map(|settings| Turntable::new(settings, Arc::default()));
     let prepared = prepare(&config, false, known(&config)?, turntable.as_ref(), None);
     let (loaded, _) = runtime()?.block_on(prepared)?;
     let count = loaded.functions.len();
@@ -207,7 +209,9 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
     }
     // Fetching can take long, so it is given up when asked to stop.
     let (mut hang_up, mut end) = process::signals().map_err(|error| error.to_string())?;
-    let turntable = config.turntable.clone().map(Turntable::new);
+    let used = Arc::<Used>::default();
+    let turntable = config.turntable.clone();
+    let turntable = turntable.map(|settings| Turntable::new(settings, used.clone()));
     let prepared = async {
         if let Some(turntable) = &turntable {
             turntable.look().await;
@@ -231,7 +235,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             },
         )
     };
-    let server = Server::bind(loaded, tracer.clone(), guard, ready.clone())
+    let server = Server::bind(loaded, tracer.clone(), guard, ready.clone(), used.clone())
         .await
         .map_err(|error| format!("cannot listen: {error}"))?;
     let address = server.local_addr().map_err(|error| error.to_string())?;
@@ -261,7 +265,7 @@ async fn serve(path: &str, config: Config) -> Result<(), String> {
             let follower = opened.map_err(|error| format!("{}: {error}", copy.display()))?;
             starting.store(false, Ordering::Relaxed);
             // signalbox is told how this is and what was used, with each report.
-            Some(follower.telling(move || health(&ready), state.metrics.totals()))
+            Some(follower.telling(move || health(&ready), used.totals()))
         }
         _ => None,
     };

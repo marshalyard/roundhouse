@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use telegraph::connection::Usage as Totals;
 use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 use telegraph::tenant::parts;
 
 use crate::runtime::{Instances, Usage};
+use crate::used::Used;
 
 /// How a call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,11 +56,9 @@ const MEMORY: &[f64] = &[
     1024.0 * MIB,
 ];
 
-#[derive(Default)]
 pub struct Metrics {
     counts: Mutex<All>,
-    /// What tenants used, for signalbox. Kept apart, so that removing a function takes nothing back.
-    totals: Totals,
+    used: Arc<Used>,
 }
 
 #[derive(Default)]
@@ -68,8 +66,6 @@ struct All {
     functions: BTreeMap<String, Counts>,
     /// Requests that reached no function, by status.
     refused: BTreeMap<u16, u64>,
-    /// Of each function, the run time that does not make a whole millisecond yet, in microseconds.
-    spare: BTreeMap<String, u128>,
     /// Applied, and refused.
     reloads: [u64; 2],
     /// Let in with the single token although stationmaster is asked.
@@ -88,6 +84,14 @@ struct Counts {
 }
 
 impl Metrics {
+    /// What calls use is added to `used` too.
+    pub fn new(used: Arc<Used>) -> Self {
+        Self {
+            counts: Mutex::default(),
+            used,
+        }
+    }
+
     /// Shows a function from now on, with how long it took to prepare.
     pub fn prepared(&self, function: &str, took: Duration) {
         let mut all = self.all();
@@ -124,19 +128,7 @@ impl Metrics {
 
     pub fn throttled(&self, function: &str) {
         self.count(function, |counts| counts.throttled += 1);
-        self.used(function, "throttled", 1);
-    }
-
-    /// Where what is used is counted.
-    pub fn totals(&self) -> Totals {
-        self.totals.clone()
-    }
-
-    /// `function` is as it is called here: with its tenant, unless it has none.
-    fn used(&self, function: &str, measure: &str, by: u64) {
-        let (tenant, name) = parts(function);
-        let resource = format!("function/{name}");
-        self.totals.add(tenant, &resource, measure, by);
+        self.used.add(function, "throttled", 1);
     }
 
     /// Counts a call as running until the result is dropped.
@@ -343,22 +335,12 @@ impl Drop for Call<'_> {
                 counts.memory.add(memory);
             }
         });
-        self.metrics.used(self.function, "calls", 1);
+        let used = &self.metrics.used;
+        used.add(self.function, "calls", 1);
         // Not one that the caller gave up on: whose fault that is cannot be told.
         let failed = !matches!(self.ended, Ended::Ok | Ended::Cancelled | Ended::Busy);
-        self.metrics
-            .used(self.function, "failed", u64::from(failed));
-        // Many short calls make up what none of them does alone.
-        let whole = {
-            let mut all = self.metrics.all();
-            let spare = all.spare.entry(self.function.into()).or_default();
-            *spare += ran.as_micros();
-            let whole = *spare / 1000;
-            *spare %= 1000;
-            whole
-        };
-        let whole = u64::try_from(whole).unwrap_or(u64::MAX);
-        self.metrics.used(self.function, "run_ms", whole);
+        used.add(self.function, "failed", u64::from(failed));
+        used.ran(self.function, ran);
     }
 }
 

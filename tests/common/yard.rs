@@ -50,6 +50,8 @@ pub struct Yard {
     pub room: Arc<AtomicUsize>,
     /// What each instance is refused while it is started, if anything.
     pub early: Arc<Mutex<Option<String>>>,
+    /// The processor time of each instance, in ms.
+    pub processor: Arc<AtomicUsize>,
     application: Arc<Application>,
 }
 
@@ -110,6 +112,7 @@ impl Yard {
             calls: Arc::default(),
             room: Arc::new(AtomicUsize::new(99)),
             early: Arc::default(),
+            processor: Arc::default(),
             application: Arc::new(application),
         }
     }
@@ -344,7 +347,12 @@ impl Yard {
         if asked == "GET /v1/instances" {
             let all = seen.instances.iter().enumerate();
             let all = all.filter(|(_, one)| !one.removed);
-            let all = all.map(|(number, _)| json!({"id": format!("{number:016x}")}));
+            let processor = self.processor.load(Ordering::SeqCst);
+            let all = all.map(|(number, one)| {
+                json!({"id": format!("{number:016x}"), "state": "running",
+                    "tenant": one.ask["tenant"], "function": one.ask["function"],
+                    "processor_ms": processor})
+            });
             return (200, Value::from_iter(all).to_string());
         }
         let id = asked.split('/').nth(3).unwrap_or_default();

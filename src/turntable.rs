@@ -17,6 +17,7 @@ use hyper::body::Incoming;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use telegraph::client::{describe, once};
+use telegraph::tenant::key;
 use telegraph::{info, warn};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -24,6 +25,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 
 use crate::config;
+use crate::used::Used;
 
 /// Stopping an instance takes up to 10 s, and the engine may be busy.
 const PATIENCE: Duration = Duration::from_secs(45);
@@ -97,6 +99,9 @@ struct Refusals {
 }
 
 pub struct Turntable {
+    pub used: Arc<Used>,
+    /// The processor time of each instance, in ms, as far as it was counted.
+    counted: Mutex<HashMap<String, u64>>,
     refusals: Mutex<Refusals>,
     settings: config::Turntable,
     session: tokio::sync::Mutex<Option<Arc<Session>>>,
@@ -107,8 +112,11 @@ pub struct Turntable {
 }
 
 impl Turntable {
-    pub fn new(settings: config::Turntable) -> Arc<Self> {
+    /// What instances use is added to `used`.
+    pub fn new(settings: config::Turntable, used: Arc<Used>) -> Arc<Self> {
         Arc::new(Self {
+            used,
+            counted: Mutex::default(),
             refusals: Mutex::default(),
             settings,
             session: tokio::sync::Mutex::default(),
@@ -296,12 +304,35 @@ impl Turntable {
         stopping.join_all().await;
     }
 
+    /// Counts the processor time that is new since the last time.
+    fn count(&self, all: &[Value]) {
+        let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::take(&mut *counted);
+        for one in all {
+            let text = |name: &str| one[name].as_str();
+            let (Some(id), Some(tenant), Some(function)) =
+                (text("id"), text("tenant"), text("function"))
+            else {
+                continue;
+            };
+            let known = before.get(id).copied().unwrap_or(0);
+            // Absent from one that has ended.
+            let now = one["processor_ms"].as_u64().unwrap_or(0).max(known);
+            if now > known {
+                self.used
+                    .add(&key(tenant, function), "processor_ms", now - known);
+            }
+            counted.insert(id.into(), now);
+        }
+    }
+
     /// Tells turntable that we are there, and looks whether it and its gate are.
     pub async fn look(&self) {
         let gate = &self.settings.gate;
         let found = async {
             let heard = self.ask(Method::GET, "/v1/instances", None).await;
-            heard.map_err(|problem| problem.to_string())?;
+            let heard = heard.and_then(|all| parse::<Vec<Value>>(&all));
+            self.count(&heard.map_err(|problem| problem.to_string())?);
             let there = UnixStream::connect(gate).await;
             there.map_err(|problem| format!("turntable's gate: {}: {problem}", gate.display()))?;
             Ok::<_, String>(())

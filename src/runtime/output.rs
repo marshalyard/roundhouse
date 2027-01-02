@@ -15,6 +15,8 @@ pub struct Log {
     about: Arc<str>,
     /// The longest first, so that one inside another does not leave a part of it.
     secrets: Arc<[String]>,
+    /// The container that writes, if it is one of several.
+    instance: Option<Arc<str>>,
 }
 
 impl Log {
@@ -32,6 +34,15 @@ impl Log {
         Self {
             about: about.into(),
             secrets: secrets.into(),
+            instance: None,
+        }
+    }
+
+    /// The same, for what one container writes.
+    pub fn of(&self, instance: &str) -> Self {
+        Self {
+            instance: Some(instance.into()),
+            ..self.clone()
         }
     }
 
@@ -47,6 +58,7 @@ impl Log {
             Some(ids) => ids.line(&self.about, level),
             None => Line {
                 level,
+                instance: self.instance.as_deref(),
                 ..Line::about(&self.about)
             },
         };

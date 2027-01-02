@@ -31,6 +31,7 @@ use crate::config::{Container, Source};
 use crate::kept::Use;
 use crate::registry::{Fetcher, Reference};
 use crate::turntable::{ending, Problem, Started, Turntable};
+use crate::used::Used;
 
 /// The most that is logged of one instance in a minute. The rest is dropped.
 const MOST: usize = 256 << 10;
@@ -259,6 +260,32 @@ struct Instance {
     let_go: Arc<AtomicBool>,
     stopped: AtomicBool,
     turntable: Arc<Turntable>,
+    kept: Kept,
+}
+
+/// The memory that is kept for an instance, whether it has calls or not.
+struct Kept {
+    function: String,
+    memory: usize,
+    /// Until when it was counted.
+    until: Mutex<Instant>,
+    used: Arc<Used>,
+}
+
+impl Kept {
+    fn count(&self) {
+        let mut until = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        self.used
+            .kept(&self.function, self.memory, now.duration_since(*until));
+        *until = now;
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.count();
+    }
 }
 
 fn let_go(instances: &[Arc<Instance>]) {
@@ -431,7 +458,7 @@ impl Shared {
     }
 
     /// Waits for a place, until `until`.
-    async fn place(self: &Arc<Self>, until: Instant) -> Result<Grant, CallError> {
+    async fn place(self: &Arc<Self>, until: Instant, usage: &Usage) -> Result<Grant, CallError> {
         let (waiter, given) = oneshot::channel();
         let entered = self.inside().pool.enter(waiter);
         let number = match entered {
@@ -447,27 +474,37 @@ impl Shared {
             Entered::Full => return Err(CallError::Busy),
             Entered::Waits(number) => number,
         };
+        let span = usage.part("wait");
         let _waiting = Waiting(self, number);
         self.grow();
-        match timeout_at(until + GRACE, given).await {
+        let given = match timeout_at(until + GRACE, given).await {
             Ok(Ok(given)) => given,
             Ok(Err(_)) => Err(CallError::NotStarted("it was removed".into(), SECOND)),
             Err(_) => {
                 let [_, busy, _, _] = self.inside().pool.counts();
                 if busy > 0 {
-                    return Err(CallError::Busy);
+                    Err(CallError::Busy)
+                } else {
+                    let time = self.settings.start_timeout;
+                    let reason = format!("it was not ready within {time:?}");
+                    Err(CallError::NotStarted(reason, SECOND))
                 }
-                let time = self.settings.start_timeout;
-                let reason = format!("it was not ready within {time:?}");
-                Err(CallError::NotStarted(reason, SECOND))
             }
+        };
+        if let Some(span) = span {
+            span.end(given.as_ref().err().map(ToString::to_string));
         }
+        given
     }
 
     /// Waits for a place and connects.
-    async fn reach(self: &Arc<Self>, until: Instant) -> Result<(Place, UnixStream), CallError> {
+    async fn reach(
+        self: &Arc<Self>,
+        until: Instant,
+        usage: &Usage,
+    ) -> Result<(Place, UnixStream), CallError> {
         loop {
-            let Grant(place, stream) = self.place(until).await?;
+            let Grant(place, stream) = self.place(until, usage).await?;
             if let Some(stream) = stream {
                 return Ok((place, stream));
             }
@@ -511,6 +548,9 @@ impl Shared {
             if let Some(then) = Instant::now().checked_sub(after) {
                 let gone = shared.inside().pool.idle(then);
                 let_go(&gone);
+            }
+            for instance in shared.inside().pool.all() {
+                instance.kept.count();
             }
             // Some may be missing since a start failed.
             shared.grow();
@@ -567,19 +607,26 @@ impl Shared {
             let_go: Arc::default(),
             stopped: AtomicBool::new(false),
             turntable: self.turntable.clone(),
+            kept: Kept {
+                function: self.name.clone(),
+                memory: self.limits.memory,
+                until: Mutex::new(Instant::now()),
+                used: self.turntable.used.clone(),
+            },
         });
+        let log = self.log.of(&instance.id);
         // It does not hold the instance, which would never be stopped then.
         let follower = Follower {
             shared: Arc::downgrade(self),
             turntable: self.turntable.clone(),
-            log: self.log.clone(),
+            log: log.clone(),
             id: instance.id.clone(),
             address: instance.address.clone(),
             over: instance.over.clone(),
             let_go: instance.let_go.clone(),
         };
         // Before anything else can happen, as it may be calling out already.
-        let (log, mut minute) = (self.log.clone(), Minute::new());
+        let mut minute = Minute::new();
         self.turntable
             .tell(&instance.address, &instance.id, move |refusal| {
                 minute.write(&log, refusal, Some(Level::Error));
@@ -631,7 +678,7 @@ impl Function for ContainerFunction {
         Box::pin(async move {
             usage.waits();
             let until = Instant::now() + self.0.settings.start_timeout;
-            let (place, stream) = self.0.reach(until).await?;
+            let (place, stream) = self.0.reach(until, &usage).await?;
             usage.runs();
             let shared = self.0.clone();
             let answer = tokio::spawn(async move {

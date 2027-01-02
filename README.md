@@ -238,6 +238,9 @@ say nothing themselves.
 - **And what each function used:** calls, how many failed, how many were turned away as too many ran, and the run time.
   `yard usage` shows it. A call failed if it answered 5xx, crashed, ran too long or answered too much. What was not told
   before a crash, at most 15 s of it, is lost, so this is not for billing.
+- **A function in containers** also has their processor time, and the memory that was kept for them, by their `memory` limit
+  and for as long as they were there, with calls or without. The processor time is read every 10 s, so the last seconds of
+  a container are missing.
 
 ## With pointsman
 
@@ -368,7 +371,8 @@ them is refused. With `signalbox` every reload is. The environment of a running 
 With `tracing.endpoint` set, each call is a span in its caller's trace, or starts a new one. The
 function receives a `traceparent` that names this span; passing it on to an API is up to the
 function. A failed call has an error status, and a [log line](#logs) with the trace. A collector
-that is down or slow costs spans, not calls. An `https` collector needs a certificate that the system
+that is down or slow costs spans, not calls. If a call had to wait for a container, that is a span `wait` below it, so a
+slow start can be told from a slow function. An `https` collector needs a certificate that the system
 trusts, so a private authority works once it is added there, or named in `SSL_CERT_FILE`.
 
 ## Logs
@@ -387,8 +391,8 @@ off. A level is only on roundhouse's own lines about a function.
 A value that `env` took with `${NAME}`, or a file that is the whole value, shows as `***` if it has 8 characters or
 more. It is no protection against a function that prints it in another form, such as in base64.
 
-What a container prints has no call in it, as several may run at once, and does not say yet which instance it is from. An application that wants that can write the
-`traceparent` of the request into its line. More than 256 KiB in a minute are not shown.
+What a container prints has no call in it, as several may run at once, but it says which container wrote it, as
+`instance=8c1d…`. An application that wants more can write the `traceparent` of the request into its line. More than 256 KiB in a minute are not shown.
 
 With a logbook, the lines of functions and roundhouse's own go there too, where those whom a policy lets can search
 them:

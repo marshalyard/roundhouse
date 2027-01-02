@@ -522,3 +522,14 @@ impl Tls {
         self.dir.path().join("certificate.pem")
     }
 }
+
+pub const IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+
+/// An image for one processor.
+pub fn image(registry: &Registry, name: &str) -> String {
+    let image = json!({"schemaVersion": 2, "mediaType": IMAGE, "about": name,
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json"},
+        "layers": [{"mediaType": LAYER, "digest": format!("sha256:{}", "1".repeat(64)), "size": 5}]});
+    registry.put("manifests", image.to_string().as_bytes())
+}

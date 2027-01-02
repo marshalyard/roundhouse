@@ -17,6 +17,7 @@ use http::{Request, Response};
 use telegraph::log::{Level, Line};
 use telegraph::outside::Origin;
 use telegraph::tenant;
+use telegraph::trace::{Active, Context, Kind, Tracer};
 
 use crate::config::Source;
 use crate::registry::Fetcher;
@@ -122,11 +123,11 @@ impl Ids {
     /// A line about `about` and this call.
     pub fn line<'a>(&'a self, about: &'a str, level: Option<Level>) -> Line<'a> {
         Line {
-            about,
             level,
             call: Some(&self.call),
             trace: Some(&self.trace),
             event: self.event.as_deref(),
+            ..Line::about(about)
         }
     }
 }
@@ -138,9 +139,11 @@ pub fn about(key: &str) -> String {
 }
 
 /// What a call has used. Kept up to date while it runs, so that it is known however it ends.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Usage {
     memory: AtomicUsize,
+    /// The span of the call, if there is one.
+    span: Option<(Tracer, Context)>,
     /// Absent if it ran from the start.
     clock: Mutex<Option<Clock>>,
 }
@@ -153,6 +156,20 @@ enum Clock {
 }
 
 impl Usage {
+    /// That of a call whose span is `span`.
+    pub fn traced(tracer: Tracer, span: Context) -> Self {
+        Self {
+            span: Some((tracer, span)),
+            ..Self::default()
+        }
+    }
+
+    /// Begins a span for a part of the call.
+    pub fn part(&self, name: &str) -> Option<Active> {
+        let (tracer, span) = self.span.as_ref()?;
+        tracer.start_span(name, Kind::Internal, Some(*span))
+    }
+
     /// The call waits from now on, which does not count as running.
     pub fn waits(&self) {
         *self.clock.lock().unwrap_or_else(PoisonError::into_inner) = Some(Clock::Waits);

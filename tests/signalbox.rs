@@ -6,7 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,11 @@ struct Yard {
 impl Yard {
     /// `more` are further plain registries.
     fn new(more: &[&str]) -> Self {
+        Self::with(more, "")
+    }
+
+    /// With further sections of the config.
+    fn with(more: &[&str], sections: &str) -> Self {
         let runtime = Runtime::new().unwrap();
         let folder = TempDir::new().unwrap();
         let storage = folder.path().join("storage");
@@ -80,7 +85,7 @@ impl Yard {
             "server: {{ listen: '127.0.0.1:0' }}\nstorage: {{ path: '{}' }}\n\
              registries: {{ {registries} }}\n\
              stationmaster: {{ url: 'http://{}', public_key: '{}' }}\n\
-             signalbox: {{ url: 'http://{}', public_key: '{}' }}\n",
+             signalbox: {{ url: 'http://{}', public_key: '{}' }}\n{sections}",
             storage.display(),
             stationmaster.address,
             stationmaster.identity.key.public(),
@@ -227,6 +232,43 @@ fn signalbox_is_told_what_was_used() {
     assert_eq!(used["failed"], 2, "{used:?}");
 }
 
+/// A container costs something without being called, and that is told too.
+#[test]
+fn signalbox_is_told_what_containers_used() {
+    let turntable = common::yard::Yard::new(|_, _, to| common::yard::reply(to, "hello"));
+    let mut yard = Yard::with(&[], &turntable.section());
+    let digest = image(&yard.registry, "one");
+    let component = yard.registry.reference(&digest);
+    yard.set(
+        "f",
+        json!({"runtime": "container", "component": component, "memory": "64MiB"}),
+    );
+    assert!(yard.settled().is_empty());
+    assert_eq!(yard.call(F).status, 200);
+    let began = Instant::now();
+    turntable.processor.store(1500, Ordering::SeqCst);
+
+    let mut used = BTreeMap::new();
+    let wanted = |used: &BTreeMap<String, u64>| {
+        let has = |measure, least| used.get(measure).is_some_and(|&number| number >= least);
+        has("processor_ms", 1500) && has("memory_mib_s", 5 * 64)
+    };
+    while !wanted(&used) {
+        for one in yard.signalbox.feed.take_used() {
+            assert_eq!(one.total.tenant, "shop");
+            assert_eq!(one.total.resource, "function/f");
+            used.insert(one.total.measure, one.total.number);
+        }
+        assert!(began.elapsed() < Duration::from_secs(40), "{used:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // What was read twice counts once.
+    assert_eq!(used["processor_ms"], 1500);
+    // It may have run a little before it answered.
+    let most = (began.elapsed().as_secs() + 2) * 64;
+    assert!(used["memory_mib_s"] <= most, "{used:?}, at most {most}");
+}
+
 #[test]
 fn what_is_removed_is_no_longer_served() {
     let mut yard = Yard::new(&[]);
@@ -345,9 +387,15 @@ fn what_failed_is_tried_again_and_refused_until_it_works() {
             config: config.server.clone(),
             functions: BTreeMap::new(),
         };
-        let server = Server::bind(loaded, Tracer::off(), None, Arc::new(|| Ok(())))
-            .await
-            .unwrap();
+        let server = Server::bind(
+            loaded,
+            Tracer::off(),
+            None,
+            Arc::new(|| Ok(())),
+            Arc::default(),
+        )
+        .await
+        .unwrap();
         let state = server.state();
         let mut told = Told::new(
             config.signalbox.clone().unwrap(),
