@@ -2,6 +2,7 @@
 
 pub mod container;
 pub mod output;
+pub mod pool;
 pub mod wasm;
 
 use std::collections::BTreeMap;
@@ -46,6 +47,26 @@ pub trait Function: Send + Sync {
         ids: Arc<Ids>,
         usage: Arc<Usage>,
     ) -> Task<'_, Result<Response<Bytes>, CallError>>;
+
+    /// What it has running, if that stays from one call to the next.
+    fn instances(&self) -> Option<Instances> {
+        None
+    }
+}
+
+/// How many instances of a function there are, and how starting them went.
+#[derive(Debug, Clone, Copy)]
+pub struct Instances {
+    pub starting: u32,
+    /// With calls.
+    pub busy: u32,
+    pub idle: u32,
+    /// Calls that wait for a place.
+    pub waiting: u32,
+    pub started: u64,
+    pub failed: u64,
+    /// What those that started took together.
+    pub start_time: Duration,
 }
 
 /// Every runtime that is there. What a function is says which one runs it.
@@ -148,6 +169,15 @@ impl Usage {
             None => began.elapsed(),
             Some(Clock::Waits) => Duration::ZERO,
             Some(Clock::RunsSince(then)) => then.elapsed(),
+        }
+    }
+
+    /// How long a call waited that came at `began`, if it is one that waits.
+    pub fn waited(&self, began: Instant) -> Option<Duration> {
+        match *self.clock.lock().unwrap_or_else(PoisonError::into_inner) {
+            None => None,
+            Some(Clock::Waits) => Some(began.elapsed()),
+            Some(Clock::RunsSince(then)) => Some(then.saturating_duration_since(began)),
         }
     }
 

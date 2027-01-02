@@ -62,7 +62,7 @@ functions:
     component: registry:5000/shop/who@$digest
     timeout: 30s
     env: { WHOAMI_NAME: shop }
-    container: { command: ["--port", "8080"] }
+    container: { command: ["--port", "8080"], idle_after: 5s }
   lost:
     runtime: container
     component: registry:5000/shop/who@$digest
@@ -129,10 +129,34 @@ read -r status _ < <(call "$url/functions/lost")
 [ "$status" = 503 ] || fail "a function that cannot start got $status"
 logged "function/lost: .*flag" || fail "the log does not have its output"
 
+# Four at once need four, and when nobody calls there are none.
+empty() {
+  for _ in $(seq 100); do
+    [ -z "$(instances)" ] && return
+    sleep 0.2
+  done
+  fail "instances are left although nobody calls"
+}
+for number in 1 2 3 4; do
+  curl -s -o /dev/null -w '%{http_code}\n' "$url/functions/who?wait=2s" >"$work/together$number" &
+done
+sleep 1.5
+[ "$(instances | wc -l)" = 4 ] || fail "not four instances for four calls"
+wait
+[ "$(sort -u "$work"/together*)" = 200 ] || fail "four calls at once got $(cat "$work"/together*)"
+empty
+for _ in 1 2 3; do
+  read -r status time < <(call "$url/functions/who")
+  [ "$status" = 200 ] || fail "after being idle, a call got $status"
+  echo "$time"
+  empty
+done | sort -n >"$work/cold"
+cold=$(sed -n 2p "$work/cold")
+
 memory=$(docker stats --no-stream --format '{{.MemUsage}}' $name)
 docker stop -t 30 $name >/dev/null
 code=$(docker inspect -f '{{.State.ExitCode}}' $name)
 [ "$code" = 0 ] || fail "exited with $code when stopped"
 [ -z "$(instances)" ] || fail "instances are left"
 
-echo "OK: first call ${first} s, later ones ${later} s (median), roundhouse has $memory"
+echo "OK: first call ${first} s, after being idle ${cold} s (median of 3), later ones ${later} s (median), roundhouse has $memory"

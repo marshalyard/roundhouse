@@ -1,11 +1,12 @@
 //! Runs container images that answer HTTP. turntable starts them, and its gate passes the calls on.
 //!
 //! An instance is started for the first call and then used again. So unlike with WebAssembly, a call may
-//! find what an earlier one left in memory. There is one instance of each function.
+//! find what an earlier one left in memory. More are started when calls wait, and those that nobody
+//! needs are stopped.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,11 +19,12 @@ use telegraph::log::Level;
 use telegraph::tenant::parts;
 use telegraph::warn;
 use tokio::net::UnixStream;
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use super::output::Log;
-use super::{about, CallError, Function, Ids, Limits, Runtime, Spec, Task, Usage};
+use super::pool::{self, Entered, Given, Pool};
+use super::{about, CallError, Function, Ids, Instances, Limits, Runtime, Spec, Task, Usage};
 use crate::config::{Container, Source};
 use crate::kept::Use;
 use crate::registry::{Fetcher, Reference};
@@ -41,10 +43,13 @@ const LONGEST_REST: u64 = 60;
 /// When to come back if turntable is not there.
 const AWAY: Duration = Duration::from_secs(5);
 const SECOND: Duration = Duration::from_secs(1);
+/// So that a call hears why an instance was not ready, which is known at the last moment.
+const GRACE: Duration = Duration::from_millis(500);
 
 pub struct Containers {
     turntable: Arc<Turntable>,
     fetcher: Arc<Fetcher>,
+    neighbours: Arc<Neighbours>,
     /// Only to see whether functions could run. Nothing is fetched or started.
     only_checks: bool,
 }
@@ -54,6 +59,7 @@ impl Containers {
         Self {
             turntable,
             fetcher,
+            neighbours: Arc::default(),
             only_checks,
         }
     }
@@ -96,6 +102,7 @@ impl Runtime for Containers {
             let shared = Arc::new(Shared {
                 turntable: self.turntable.clone(),
                 fetcher: self.fetcher.clone(),
+                neighbours: self.neighbours.clone(),
                 name: spec.name.clone(),
                 log: Log::new(about, &spec.secrets),
                 from: from.clone(),
@@ -103,9 +110,19 @@ impl Runtime for Containers {
                 settings: settings.clone(),
                 env: spec.env.clone(),
                 limits: spec.limits,
-                waiting: AtomicU32::new(0),
-                current: Mutex::default(),
-                starts: tokio::sync::Mutex::default(),
+                inside: Mutex::new(Inside {
+                    pool: Pool::new(pool::Limits {
+                        per_instance: settings.per_instance,
+                        instances: settings.instances,
+                        waiting: settings.max_waiting,
+                    }),
+                    failures: 0,
+                    rest: None,
+                    closed: false,
+                    started: 0,
+                    failed: 0,
+                    start_time: Duration::ZERO,
+                }),
                 _files: used,
             });
             if !self.only_checks {
@@ -118,19 +135,33 @@ impl Runtime for Containers {
                     ),
                     Err(problem) => return Err(format!("{from}: {problem}")),
                 }
+                self.neighbours.add(&shared);
+                let idle = Shared::rest(Arc::downgrade(&shared), settings.idle_after);
+                tokio::spawn(idle);
             }
             Ok(Box::new(ContainerFunction(shared)) as Box<dyn Function>)
         })
     }
 }
 
-/// Being dropped, it lets go of its instance, which is stopped once its calls have ended.
+/// Being dropped, it lets go of its instances. Each is stopped once its calls have ended.
 struct ContainerFunction(Arc<Shared>);
+
+impl Drop for ContainerFunction {
+    fn drop(&mut self) {
+        let mut inside = self.0.inside();
+        inside.closed = true;
+        let gone = inside.pool.retire(|_| true);
+        drop(inside);
+        let_go(&gone);
+    }
+}
 
 /// What calls, and the tasks that go on without them, have in common.
 struct Shared {
     turntable: Arc<Turntable>,
     fetcher: Arc<Fetcher>,
+    neighbours: Arc<Neighbours>,
     name: String,
     log: Log,
     from: Reference,
@@ -139,32 +170,79 @@ struct Shared {
     settings: Container,
     env: BTreeMap<String, String>,
     limits: Limits,
-    /// Calls that no instance has taken yet.
-    waiting: AtomicU32,
-    /// The instance that calls go to.
-    current: Mutex<Option<Arc<Instance>>>,
-    /// Held while one is started, so that there is only one.
-    starts: tokio::sync::Mutex<Starts>,
+    inside: Mutex<Inside>,
     /// Kept for as long as it is.
     _files: Vec<Use>,
 }
 
-/// How starting went.
-#[derive(Default)]
-struct Starts {
-    /// In a row.
+type Waiter = oneshot::Sender<Result<Grant, CallError>>;
+
+struct Inside {
+    pool: Pool<Arc<Instance>, Waiter>,
+    /// Starts that failed in a row.
     failures: u32,
-    /// It is not tried before this, and why.
+    /// None is started before this, and why.
     rest: Option<(Instant, String)>,
+    /// The function is gone, and needs no more instances.
+    closed: bool,
+    started: u64,
+    failed: u64,
+    start_time: Duration,
 }
 
-impl Starts {
-    fn failed(&mut self, reason: &str) -> CallError {
-        let rest = 1_u64 << self.failures.min(6);
-        let rest = Duration::from_secs(rest.min(LONGEST_REST));
+impl Inside {
+    /// Why nothing is started at the moment, if nothing is.
+    fn resting(&self) -> Option<CallError> {
+        let (until, reason) = self.rest.as_ref()?;
+        let left = until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| CallError::NotStarted(reason.clone(), left))
+    }
+
+    /// Notes that one did not start, which is the function's own fault.
+    fn rests(&mut self, reason: String) -> CallError {
+        // Of several that failed together, one counts.
+        if let Some(resting) = self.resting() {
+            return resting;
+        }
+        let rest = Duration::from_secs((1 << self.failures.min(6)).min(LONGEST_REST));
         self.failures += 1;
-        self.rest = Some((Instant::now() + rest, reason.into()));
-        CallError::NotStarted(reason.into(), rest)
+        self.rest = Some((Instant::now() + rest, reason.clone()));
+        CallError::NotStarted(reason, rest)
+    }
+}
+
+/// The functions that could give up an instance for another.
+#[derive(Default)]
+struct Neighbours(Mutex<Vec<Weak<Shared>>>);
+
+impl Neighbours {
+    fn all(&self) -> MutexGuard<'_, Vec<Weak<Shared>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, one: &Arc<Shared>) {
+        let mut all = self.all();
+        all.retain(|one| one.strong_count() > 0);
+        all.push(Arc::downgrade(one));
+    }
+
+    /// Stops the instance that has been idle for the longest, and says whether there was one.
+    async fn make_room(&self) -> bool {
+        let all: Vec<_> = self.all().iter().filter_map(Weak::upgrade).collect();
+        let idle = all.iter().filter_map(|one| {
+            let since = one.inside().pool.idle_since()?;
+            Some((since, one))
+        });
+        let Some((since, one)) = idle.min_by_key(|(since, _)| *since) else {
+            return false;
+        };
+        let gone = one.inside().pool.idle(since);
+        let_go(&gone);
+        for instance in &gone {
+            instance.stop().await;
+        }
+        // If a call was quicker, another may be idle.
+        true
     }
 }
 
@@ -172,20 +250,21 @@ impl Starts {
 struct Instance {
     id: String,
     address: String,
-    /// Closed when it gets no more calls.
-    places: Arc<Semaphore>,
-    /// Whether it has ever taken a connection.
-    ready: Arc<AtomicBool>,
     /// Why it cannot answer any more.
     over: Arc<watch::Sender<Option<String>>>,
+    /// That it ends is what we wanted.
+    let_go: Arc<AtomicBool>,
+    stopped: AtomicBool,
     turntable: Arc<Turntable>,
 }
 
-impl Instance {
-    fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+fn let_go(instances: &[Arc<Instance>]) {
+    for instance in instances {
+        instance.let_go.store(true, Ordering::Relaxed);
     }
+}
 
+impl Instance {
     /// Waits until it cannot answer any more, and says why.
     async fn over(&self) -> String {
         let mut over = self.over.subscribe();
@@ -193,145 +272,246 @@ impl Instance {
         // The sender is here, so there is always a reason.
         reason.ok().and_then(|why| why.clone()).unwrap_or_default()
     }
+
+    /// Stops it and waits for that, rather than in the background.
+    async fn stop(&self) {
+        if self.turntable.remove(&self.id).await.is_ok() {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        self.turntable.stop(std::mem::take(&mut self.id));
+        if !*self.stopped.get_mut() {
+            self.turntable.stop(std::mem::take(&mut self.id));
+        }
     }
 }
 
-/// Counts a call while it waits.
-struct Waiting<'a>(&'a AtomicU32);
+/// A call's place on an instance, which the next one gets when this is dropped.
+struct Place {
+    shared: Arc<Shared>,
+    member: u64,
+    instance: Arc<Instance>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let given = self.shared.inside().pool.left(self.member, Instant::now());
+        self.shared.hand_out(given, None);
+    }
+}
+
+/// A place, and a connection if there is one already.
+struct Grant(Place, Option<UnixStream>);
+
+/// Takes a call out of the queue when it no longer waits.
+struct Waiting<'a>(&'a Shared, u64);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.inside().pool.forget(self.1);
     }
 }
-
-/// An instance with a place on it, and the connection.
-type Reached = (Arc<Instance>, OwnedSemaphorePermit, UnixStream);
 
 impl Shared {
     fn about(&self) -> String {
         about(&self.name)
     }
 
-    fn current(&self) -> std::sync::MutexGuard<'_, Option<Arc<Instance>>> {
-        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Nothing that is dropped while this is held may be a [`Place`], which needs it too.
+    fn inside(&self) -> MutexGuard<'_, Inside> {
+        self.inside.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The instance, if it still takes calls.
-    fn open(&self) -> Option<Arc<Instance>> {
-        let current = self.current().clone();
-        current.filter(|instance| !instance.places.is_closed())
+    /// Gives places to those who waited. The first gets `stream`, which is to the same instance. Whoever
+    /// has gone meanwhile drops the place, and the next one gets it.
+    fn hand_out(
+        self: &Arc<Self>,
+        given: Vec<Given<Arc<Instance>, Waiter>>,
+        mut stream: Option<UnixStream>,
+    ) {
+        for (waiter, member, instance) in given {
+            let shared = self.clone();
+            let place = Place {
+                shared,
+                member,
+                instance,
+            };
+            let _ = waiter.send(Ok(Grant(place, stream.take())));
+        }
     }
 
-    /// A place on an instance that is ready, if one is free. Nobody who waits is overtaken: a place that
-    /// becomes free is theirs at once.
-    fn free(&self) -> Option<(Arc<Instance>, OwnedSemaphorePermit)> {
-        let instance = self.open().filter(|instance| instance.is_ready())?;
-        let place = instance.places.clone().try_acquire_owned().ok()?;
-        Some((instance, place))
+    /// Starts as many instances as are missing, or says to those who wait that there will be none.
+    fn grow(self: &Arc<Self>) {
+        let mut inside = self.inside();
+        if inside.closed {
+            return;
+        }
+        if let Some(problem) = inside.resting() {
+            let waiting = inside.pool.hopeless();
+            drop(inside);
+            refuse(waiting, &problem);
+            return;
+        }
+        let missing = inside.pool.missing();
+        drop(inside);
+        for _ in 0..missing {
+            tokio::spawn(self.clone().start_one());
+        }
     }
 
-    /// Gives `instance` no more calls. Those that it has are finished.
-    fn leave(&self, instance: &str, places: &Semaphore) {
-        places.close();
-        let mut current = self.current();
-        let left = current.take_if(|current| current.id == instance);
-        drop(current);
-        drop(left);
+    /// Starts an instance and waits until it takes a connection, on its own, so that callers who leave do
+    /// not leave half of one.
+    async fn start_one(self: Arc<Self>) {
+        let began = Instant::now();
+        let problem = match self.start().await {
+            Ok(started) => {
+                let instance = self.follow(started);
+                match self.first_connection(&instance).await {
+                    Ok(stream) => {
+                        let mut inside = self.inside();
+                        inside.failures = 0;
+                        inside.rest = None;
+                        inside.started += 1;
+                        inside.start_time += began.elapsed();
+                        if inside.closed {
+                            drop(inside);
+                            let_go(&[instance]);
+                            return;
+                        }
+                        let given = inside.pool.ready(instance, Instant::now());
+                        drop(inside);
+                        self.hand_out(given, Some(stream));
+                        return;
+                    }
+                    Err(problem) => {
+                        let_go(&[instance]);
+                        problem
+                    }
+                }
+            }
+            Err(problem) => problem,
+        };
+        let mut inside = self.inside();
+        inside.failed += 1;
+        let (problem, own) = match problem {
+            // It is worth trying as soon as turntable is there.
+            Problem::Away(problem) => (CallError::NotStarted(problem, AWAY), false),
+            Problem::Refused(_, problem) => (inside.rests(problem), true),
+        };
+        let waiting = inside.pool.failed();
+        drop(inside);
+        if own && waiting.is_empty() {
+            // Otherwise each call says it.
+            let text = problem.to_string();
+            self.log.write(text.as_bytes(), Some(Level::Warn), None);
+        }
+        refuse(waiting, &problem);
     }
 
-    fn late(&self) -> CallError {
-        let time = self.settings.start_timeout;
-        CallError::NotStarted(format!("it was not ready within {time:?}"), SECOND)
+    async fn first_connection(&self, instance: &Instance) -> Result<UnixStream, Problem> {
+        let (port, time) = (self.settings.port, self.settings.start_timeout);
+        let until = Instant::now() + time;
+        let refused = |text| Problem::Refused(StatusCode::SERVICE_UNAVAILABLE, text);
+        tokio::select! {
+            connected = self.turntable.connect(&instance.address, port, until) => match connected {
+                Err(Problem::Refused(_, problem)) => Err(refused(format!(
+                    "it took no connection on port {port} within {time:?} ({problem}); one that listens \
+                     only on 127.0.0.1 cannot be reached"
+                ))),
+                connected => connected,
+            },
+            reason = instance.over() => Err(refused(reason)),
+        }
     }
 
-    /// Finds or starts an instance that has a place, and connects to it.
-    async fn reach(self: &Arc<Self>, until: Instant) -> Result<Reached, CallError> {
-        let mut found = self.free();
-        let mut waiting = None;
+    /// Waits for a place, until `until`.
+    async fn place(self: &Arc<Self>, until: Instant) -> Result<Grant, CallError> {
+        let (waiter, given) = oneshot::channel();
+        let entered = self.inside().pool.enter(waiter);
+        let number = match entered {
+            Entered::Here(member, instance) => {
+                let shared = self.clone();
+                let place = Place {
+                    shared,
+                    member,
+                    instance,
+                };
+                return Ok(Grant(place, None));
+            }
+            Entered::Full => return Err(CallError::Busy),
+            Entered::Waits(number) => number,
+        };
+        let _waiting = Waiting(self, number);
+        self.grow();
+        match timeout_at(until + GRACE, given).await {
+            Ok(Ok(given)) => given,
+            Ok(Err(_)) => Err(CallError::NotStarted("it was removed".into(), SECOND)),
+            Err(_) => {
+                let [_, busy, _, _] = self.inside().pool.counts();
+                if busy > 0 {
+                    return Err(CallError::Busy);
+                }
+                let time = self.settings.start_timeout;
+                let reason = format!("it was not ready within {time:?}");
+                Err(CallError::NotStarted(reason, SECOND))
+            }
+        }
+    }
+
+    /// Waits for a place and connects.
+    async fn reach(self: &Arc<Self>, until: Instant) -> Result<(Place, UnixStream), CallError> {
         loop {
-            let (instance, place) = if let Some(found) = found.take() {
-                found
-            } else {
-                if waiting.is_none() {
-                    let before = self.waiting.fetch_add(1, Ordering::Relaxed);
-                    waiting = Some(Waiting(&self.waiting));
-                    if before >= self.settings.max_waiting {
-                        return Err(CallError::Busy);
-                    }
-                }
-                let instance = timeout_at(until, self.instance()).await;
-                let instance = instance.map_err(|_| self.late())??;
-                let place = instance.places.clone().acquire_owned();
-                match timeout_at(until, place).await {
-                    Ok(Ok(place)) => (instance, place),
-                    Ok(Err(_)) if instance.is_ready() => continue,
-                    Ok(Err(_)) => return Err(self.not_started(instance.over().await).await),
-                    Err(_) if instance.is_ready() => return Err(CallError::Busy),
-                    Err(_) => return Err(self.late()),
-                }
-            };
-            let port = self.settings.port;
-            let connected = tokio::select! {
-                connected = self.turntable.connect(&instance.address, port, until) => connected,
-                reason = instance.over() => match instance.is_ready() {
-                    true => continue,
-                    false => return Err(self.not_started(reason).await),
-                },
-            };
-            match connected {
-                Ok(stream) => {
-                    if !instance.ready.swap(true, Ordering::Relaxed) {
-                        *self.starts.lock().await = Starts::default();
-                    }
-                    return Ok((instance, place, stream));
-                }
-                Err(Problem::Away(problem)) => {
-                    return Err(CallError::NotStarted(problem, AWAY));
-                }
-                Err(Problem::Refused(_, problem)) => {
-                    let time = self.settings.start_timeout;
-                    let reason = format!(
-                        "it took no connection on port {port} within {time:?} ({problem}); one that \
-                         listens only on 127.0.0.1 cannot be reached"
-                    );
-                    return Err(self.give_up(&instance, reason).await);
-                }
+            let Grant(place, stream) = self.place(until).await?;
+            if let Some(stream) = stream {
+                return Ok((place, stream));
             }
+            let instance = place.instance.clone();
+            let port = self.settings.port;
+            let problem = tokio::select! {
+                connected = self.turntable.connect(&instance.address, port, until) => match connected {
+                    Ok(stream) => return Ok((place, stream)),
+                    Err(problem) => problem,
+                },
+                // Nothing was sent yet, so another can have it.
+                _ = instance.over() => continue,
+            };
+            return Err(match problem {
+                Problem::Away(problem) => CallError::NotStarted(problem, AWAY),
+                Problem::Refused(_, problem) => {
+                    self.retire(&instance.id);
+                    let reason = format!("it takes no more connections on port {port}: {problem}");
+                    CallError::NotStarted(reason, SECOND)
+                }
+            });
         }
     }
 
-    /// The instance, started if there is none.
-    async fn instance(self: &Arc<Self>) -> Result<Arc<Instance>, CallError> {
-        if let Some(instance) = self.open() {
-            return Ok(instance);
+    /// Gives an instance no more calls, and replaces it if calls wait. Says whether it had any to get.
+    fn retire(self: &Arc<Self>, id: &str) -> bool {
+        let gone = self.inside().pool.retire(|one| one.id == id);
+        let_go(&gone);
+        self.grow();
+        !gone.is_empty()
+    }
+
+    /// Stops instances that had no call for a while, for as long as the function is there.
+    async fn rest(shared: Weak<Self>, after: Duration) {
+        let every = (after / 10).clamp(Duration::from_millis(50), Duration::from_secs(5));
+        loop {
+            sleep(every).await;
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            if let Some(then) = Instant::now().checked_sub(after) {
+                let gone = shared.inside().pool.idle(then);
+                let_go(&gone);
+            }
+            // Some may be missing since a start failed.
+            shared.grow();
         }
-        // On its own, so that a caller who leaves does not leave an instance that nobody knows.
-        let shared = self.clone();
-        let started = tokio::spawn(async move {
-            let mut starts = shared.starts.lock().await;
-            if let Some(instance) = shared.open() {
-                return Ok(instance);
-            }
-            if let Some((until, reason)) = &starts.rest {
-                let left = until.saturating_duration_since(Instant::now());
-                if !left.is_zero() {
-                    return Err(CallError::NotStarted(reason.clone(), left));
-                }
-            }
-            match shared.start().await {
-                Ok(started) => Ok(shared.follow(started)),
-                Err(Problem::Away(problem)) => Err(CallError::NotStarted(problem, AWAY)),
-                Err(problem) => Err(starts.failed(&problem.to_string())),
-            }
-        });
-        let failed = |problem: tokio::task::JoinError| CallError::Crashed(problem.to_string());
-        started.await.map_err(failed)?
     }
 
     async fn fetch(&self) -> Result<(), Problem> {
@@ -352,67 +532,51 @@ impl Shared {
             "command": self.settings.command, "env": self.env,
             "port": self.settings.port, "memory": self.limits.memory,
         });
-        match self.turntable.start(&wanted).await {
-            Err(Problem::Refused(StatusCode::CONFLICT, _)) => {
-                self.fetch().await?;
-                self.turntable.start(&wanted).await
+        let mut fetched = false;
+        loop {
+            match self.turntable.start(&wanted).await {
+                Err(Problem::Refused(StatusCode::CONFLICT, _)) if !fetched => {
+                    self.fetch().await?;
+                    fetched = true;
+                }
+                // An idle instance costs its function a slower call later. Without room, this one fails.
+                Err(Problem::Refused(StatusCode::TOO_MANY_REQUESTS, problem)) => {
+                    if !self.neighbours.make_room().await {
+                        let status = StatusCode::TOO_MANY_REQUESTS;
+                        return Err(Problem::Refused(status, problem));
+                    }
+                }
+                started => return started,
             }
-            started => started,
         }
     }
 
-    /// Takes an instance into use, and follows what it writes until it ends.
+    /// Follows what an instance writes, until it ends.
     fn follow(self: &Arc<Self>, started: Started) -> Arc<Instance> {
-        let places = self.settings.per_instance as usize;
         let instance = Arc::new(Instance {
             id: started.id,
             address: started.address,
-            places: Arc::new(Semaphore::new(places)),
-            ready: Arc::default(),
             over: Arc::new(watch::Sender::new(None)),
+            let_go: Arc::default(),
+            stopped: AtomicBool::new(false),
             turntable: self.turntable.clone(),
         });
-        *self.current() = Some(instance.clone());
         // It does not hold the instance, which would never be stopped then.
         let follower = Follower {
             shared: Arc::downgrade(self),
             turntable: self.turntable.clone(),
             log: self.log.clone(),
             id: instance.id.clone(),
-            places: instance.places.clone(),
-            ready: instance.ready.clone(),
             over: instance.over.clone(),
+            let_go: instance.let_go.clone(),
         };
         tokio::spawn(follower.run());
         instance
     }
 
-    /// Ends the wait for an instance that is not ready in time.
-    async fn give_up(&self, instance: &Instance, reason: String) -> CallError {
-        let mut starts = self.starts.lock().await;
-        // Another call may have done it.
-        let first = !instance.places.is_closed();
-        self.leave(&instance.id, &instance.places);
-        if first {
-            let failed = starts.failed(&reason);
-            instance.over.send_replace(Some(reason));
-            return failed;
-        }
-        drop(starts);
-        self.not_started(reason).await
-    }
-
-    /// For a call that waited for an instance that someone else found to have failed.
-    async fn not_started(&self, reason: String) -> CallError {
-        let starts = self.starts.lock().await;
-        let until = starts.rest.as_ref().map(|(until, _)| *until);
-        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
-        CallError::NotStarted(reason, left.unwrap_or(SECOND))
-    }
-
     /// Sends the call, whose time starts now.
     async fn exchange(
-        &self,
+        self: &Arc<Self>,
         instance: &Instance,
         stream: UnixStream,
         request: Request<Bytes>,
@@ -435,7 +599,7 @@ impl Shared {
         let answered = timeout(self.limits.time, answered).await;
         answered.unwrap_or_else(|_| {
             // It may go on with this call for good.
-            self.leave(&instance.id, &instance.places);
+            self.retire(&instance.id);
             Err(CallError::TimedOut)
         })
     }
@@ -453,17 +617,36 @@ impl Function for ContainerFunction {
         Box::pin(async move {
             usage.waits();
             let until = Instant::now() + self.0.settings.start_timeout;
-            let (instance, place, stream) = self.0.reach(until).await?;
+            let (place, stream) = self.0.reach(until).await?;
             usage.runs();
             let shared = self.0.clone();
             let answer = tokio::spawn(async move {
-                let answer = shared.exchange(&instance, stream, request).await;
-                drop(place);
-                answer
+                // The place is free when this ends.
+                shared.exchange(&place.instance, stream, request).await
             });
             let failed = |problem: tokio::task::JoinError| CallError::Crashed(problem.to_string());
             answer.await.map_err(failed)?
         })
+    }
+
+    fn instances(&self) -> Option<Instances> {
+        let inside = self.0.inside();
+        let [starting, busy, idle, waiting] = inside.pool.counts();
+        Some(Instances {
+            starting,
+            busy,
+            idle,
+            waiting,
+            started: inside.started,
+            failed: inside.failed,
+            start_time: inside.start_time,
+        })
+    }
+}
+
+fn refuse(waiting: Vec<Waiter>, problem: &CallError) {
+    for waiter in waiting {
+        let _ = waiter.send(Err(problem.clone()));
     }
 }
 
@@ -531,9 +714,8 @@ struct Follower {
     turntable: Arc<Turntable>,
     log: Log,
     id: String,
-    places: Arc<Semaphore>,
-    ready: Arc<AtomicBool>,
     over: Arc<watch::Sender<Option<String>>>,
+    let_go: Arc<AtomicBool>,
 }
 
 impl Follower {
@@ -548,25 +730,15 @@ impl Follower {
                 Err(Problem::Refused(..)) => break "it was removed".into(),
             }
         };
-        // Otherwise it was let go, and this is no news.
-        let sudden = !self.places.is_closed();
+        let sudden = !self.let_go.load(Ordering::Relaxed);
         if let Some(shared) = self.shared.upgrade().filter(|_| sudden) {
-            if self.ready.load(Ordering::Relaxed) {
+            // One that was still starting is not there yet, and whoever started it says so.
+            if shared.retire(&self.id) {
                 self.log.write(reason.as_bytes(), Some(Level::Warn), None);
-                shared.leave(&self.id, &self.places);
-            } else {
-                // Before anyone hears of it, so that the next call does not try at once.
-                let mut starts = shared.starts.lock().await;
-                shared.leave(&self.id, &self.places);
-                starts.failed(&reason);
             }
         }
-        self.places.close();
-        self.over.send_if_modified(|over| {
-            let first = over.is_none();
-            over.get_or_insert(reason);
-            first
-        });
+        // After that, so that whoever hears it gets another.
+        self.over.send_replace(Some(reason));
     }
 
     /// Logs lines until there are no more, and gives what the last says of the end. It starts from the

@@ -273,7 +273,14 @@ impl Server {
 async fn respond(state: &State, request: Request<Incoming>) -> Reply {
     let metrics = || {
         let spans = state.tracer.counts();
-        state.metrics.render(spans, state.guard.as_ref())
+        let loaded = state.loaded.get();
+        let instances = loaded.functions.iter();
+        let instances = instances
+            .filter_map(|(name, hosted)| Some((name.as_str(), hosted.function.instances()?)));
+        let instances: Vec<_> = instances.collect();
+        state
+            .metrics
+            .render(spans, state.guard.as_ref(), &instances)
     };
     if let Some(answer) = operate(&request, || (state.ready)(), metrics) {
         return answer;

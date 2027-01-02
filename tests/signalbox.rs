@@ -193,9 +193,13 @@ fn signalbox_is_told_what_was_used() {
     assert_eq!(yard.call("/tenants/shop/functions/g").status, 404);
     std::thread::scope(|scope| {
         let slow = scope.spawn(|| yard.call(&format!("{F}/wait")).status);
-        within(Duration::from_secs(10), "one is turned away", || {
-            yard.call(F).status == 429
+        // Another call before that could take the only place from it.
+        let running = r#"roundhouse_calls_running{tenant="shop",function="f"} 1"#;
+        eventually("it runs", || {
+            let roundhouse = yard.roundhouse.as_ref().unwrap();
+            roundhouse.metrics().contains(running)
         });
+        assert_eq!(yard.call(F).status, 429);
         assert_eq!(slow.join().unwrap(), 200);
     });
 

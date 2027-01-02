@@ -44,6 +44,8 @@ pub struct Yard {
     /// What fetching an image fails with, if it does.
     pub fails: Arc<Mutex<Option<String>>>,
     pub calls: Arc<AtomicUsize>,
+    /// How many instances there may be.
+    pub room: Arc<AtomicUsize>,
     application: Arc<Application>,
 }
 
@@ -102,6 +104,7 @@ impl Yard {
             refuses: Arc::default(),
             fails: Arc::default(),
             calls: Arc::default(),
+            room: Arc::new(AtomicUsize::new(99)),
             application: Arc::new(application),
         }
     }
@@ -289,6 +292,10 @@ impl Yard {
             }
             if let Some((status, problem)) = self.refuses.lock().unwrap().clone() {
                 return (status, problem);
+            }
+            let there = seen.instances.iter().filter(|one| !one.removed).count();
+            if there >= self.room.load(Ordering::SeqCst) {
+                return (429, format!("there are {there} instances already"));
             }
             let number = seen.instances.len();
             seen.instances.push(Instance {

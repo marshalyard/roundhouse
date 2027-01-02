@@ -385,28 +385,99 @@ fn starting_does_not_count_as_running() {
 }
 
 #[test]
-fn an_instance_has_no_more_calls_than_it_wants() {
+fn there_are_as_many_instances_as_the_calls_need() {
     let test = Test::new(|_, _, to| {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(600));
         reply(to, "hello");
     });
-    let roundhouse = test.run(", concurrency: 20, container: { max_waiting: 2 }");
-    assert_eq!(roundhouse.get(CALL).status, 200);
-    let open: Vec<_> = (0..4)
-        .map(|number| {
-            let call = roundhouse.open(&get(CALL));
-            std::thread::sleep(Duration::from_millis(50));
-            // Only one reaches it.
-            assert_eq!(test.yard.calls.load(Ordering::SeqCst), 2, "{number}");
-            call
-        })
-        .collect();
-    let answers: Vec<Reply> = open.into_iter().map(read).collect();
-    let statuses: Vec<u16> = answers.iter().map(|answer| answer.status).collect();
-    assert_eq!(statuses, [200, 200, 200, 429]);
-    assert_eq!(answers[3].refused(), Some("busy"));
-    assert!(answers[3].head.contains("retry-after: 1"));
+    let roundhouse = test.run(", concurrency: 6, container: { per_instance: 2 }");
+    let began = Instant::now();
+    let open: Vec<_> = (0..5).map(|_| roundhouse.open(&get(CALL))).collect();
+    for call in open {
+        assert_eq!(read(call).status, 200);
+    }
+    assert!(
+        began.elapsed() < Duration::from_millis(1150),
+        "one waited for another"
+    );
+    assert_eq!(test.yard.started(), 3);
+    // They are used again.
+    let open: Vec<_> = (0..6).map(|_| roundhouse.open(&get(CALL))).collect();
+    for call in open {
+        assert_eq!(read(call).status, 200);
+    }
+    assert_eq!(test.yard.started(), 3);
+}
+
+#[test]
+fn only_so_many_calls_wait() {
+    let test = Test::new(hello);
+    test.yard.listens.store(false, Ordering::SeqCst);
+    let roundhouse = test.run(", concurrency: 20, container: { per_instance: 20, max_waiting: 2 }");
+    let first = roundhouse.open(&get(CALL));
+    let second = roundhouse.open(&get(CALL));
+    let waiting = r#"roundhouse_calls_waiting{tenant="default",function="f"} 2"#;
+    eventually("both wait", || roundhouse.metrics().contains(waiting));
+    let third = roundhouse.get(CALL);
+    assert_eq!((third.status, third.refused()), (429, Some("busy")));
+    assert!(third.head.contains("retry-after: 1"));
+    // One who leaves makes room in the queue.
+    drop(second);
+    let waiting = waiting.replace("} 2", "} 1");
+    eventually("one is gone", || roundhouse.metrics().contains(&waiting));
+    let fourth = roundhouse.open(&get(CALL));
+    test.yard.listens.store(true, Ordering::SeqCst);
+    assert_eq!(read(first).status, 200);
+    assert_eq!(read(fourth).status, 200);
     assert_eq!(test.yard.started(), 1);
+}
+
+#[test]
+fn nothing_runs_when_nobody_calls() {
+    let test = Test::new(hello);
+    let roundhouse = test.run(", container: { idle_after: 500ms }");
+    for number in 1..=2 {
+        assert_eq!(roundhouse.get(CALL).status, 200);
+        assert_eq!(test.yard.there(), 1);
+        eventually("it is stopped", || test.yard.there() == 0);
+        assert_eq!(test.yard.started(), number);
+    }
+    // That it ended was no surprise.
+    assert!(!roundhouse.says("level=warn"));
+    let metrics = roundhouse.metrics();
+    for line in [
+        r#"roundhouse_instances{tenant="default",function="f",state="idle"} 0"#,
+        r#"roundhouse_starts_total{tenant="default",function="f",result="ok"} 2"#,
+        r#"roundhouse_wait_seconds_count{tenant="default",function="f"} 2"#,
+    ] {
+        assert!(metrics.contains(line), "no {line} in {metrics}");
+    }
+    assert!(!metrics.contains(r#"roundhouse_instances{tenant="default",function="w""#));
+}
+
+#[test]
+fn an_idle_one_makes_room_for_another_function() {
+    let test = Test::new(|head, _, to| {
+        if head.contains("/slow") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        hello(head, "", to);
+    });
+    test.yard.room.store(1, Ordering::SeqCst);
+    let reference = test.registry.reference(&test.digest);
+    let yaml =
+        test.config("") + &format!("  g: {{ runtime: container, component: '{reference}' }}\n");
+    let roundhouse = Roundhouse::run(&yaml);
+    assert_eq!(roundhouse.get(CALL).status, 200);
+    assert_eq!(roundhouse.get("/functions/g").status, 200);
+    assert_eq!((test.yard.started(), test.yard.there()), (2, 1));
+    // One with a call is not stopped for anybody.
+    let slow = roundhouse.open(&get("/functions/g/slow"));
+    eventually("it is called", || {
+        test.yard.calls.load(Ordering::SeqCst) == 3
+    });
+    not_started(&roundhouse.get(CALL));
+    assert_eq!(read(slow).status, 200);
 }
 
 #[test]
@@ -415,7 +486,7 @@ fn a_caller_who_leaves_does_not_free_the_instance() {
         std::thread::sleep(Duration::from_millis(800));
         reply(to, "hello");
     });
-    let roundhouse = test.run("");
+    let roundhouse = test.run(", concurrency: 1");
     assert_eq!(roundhouse.get(CALL).status, 200);
     let call = roundhouse.open(&get(CALL));
     eventually("it is called", || {

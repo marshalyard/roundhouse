@@ -5,8 +5,8 @@ Part of [marshalyard](https://github.com/marshalyard), a small modular serverles
 Runs functions. A function receives an HTTP request carrying a
 [CloudEvent](https://cloudevents.io) and answers with an HTTP response.
 
-> **Status: early.** It runs WebAssembly functions and, as a [first step](#functions-in-containers), container
-> images. Settings may still change between `0.x` versions. The
+> **Status: early.** It runs WebAssembly functions and, [container
+> images](#functions-in-containers). Settings may still change between `0.x` versions. The
 > [design](https://marshalyard.github.io/docs/design/functions.html) covers the whole.
 
 A roundhouse is the building in a rail yard where engines of different kinds are kept and sent out
@@ -175,6 +175,7 @@ functions:
       per_instance: 20          # calls at once; 1 unless set
       start_timeout: 10s        # how long a call waits for it
       max_waiting: 32           # calls that wait at once; more get 429
+      idle_after: 5m            # then an instance is stopped
       command: [serve]          # in place of the image's own
 ```
 
@@ -182,10 +183,14 @@ Everything before the first call is done when roundhouse starts: the registry is
 read the image, and turntable fetches it. If the image is a list for several processors, the one for this machine is
 taken.
 
-- **The first call starts it** and waits until it takes connections. After that it keeps running, until the function is
-  changed or removed or roundhouse stops. Stopping it when nobody calls is [not built yet](#plan), and neither is more
-  than one instance of a function. So set `per_instance` if the application can do several things at once; with 1, calls
-  go one after the other.
+- **The first call starts an instance** and waits until it takes connections. More are started when calls wait, up to
+  `concurrency` divided by `per_instance`. With 4 and 1, the defaults, that is four. So set `per_instance` if the
+  application can do several things at once.
+- **One that had no call for `idle_after` is stopped.** When nobody calls, nothing runs, and the next call waits for a
+  start again. A longer time means fewer slow calls and more memory in use.
+- **If turntable has no room,** the instance of any function that has been idle for the longest is stopped for the new
+  one. One with calls never is.
+- **`max_concurrency` counts calls that wait too,** of all functions together. With containers, raise it from 16.
 - **It must listen on all addresses,** not only on `127.0.0.1`, which is a common default.
 - **Waiting is not running.** `timeout` starts when the instance gets the call. A caller may have to wait for
   `start_timeout` and `timeout` together, so a destination in pointsman needs at least that.
@@ -310,10 +315,15 @@ always stays.
 | `roundhouse_calls_running` | calls running now |
 | `roundhouse_throttled_total` | calls answered `429` |
 | `roundhouse_prepare_seconds` | how long it took to load |
+| `roundhouse_instances` | its containers, by `state`: `starting`, `busy` or `idle` |
+| `roundhouse_starts_total` | containers started, by `result`: `ok` or `failed` |
+| `roundhouse_start_seconds_total` | how long the `ok` ones took together, until they took a connection |
+| `roundhouse_calls_waiting` | calls that wait for a container now |
+| `roundhouse_wait_seconds` | how long calls waited for one, as a histogram |
 
 `roundhouse_refused_requests_total` counts requests that reached no function, by status. What a
 function used is in the same numbers: calls, run time and memory, failed calls included. They start
-again from zero when roundhouse restarts.
+again from zero when roundhouse restarts, and those about containers also when their function changes.
 
 With stationmaster there are also:
 
@@ -369,7 +379,7 @@ off. A level is only on roundhouse's own lines about a function.
 A value that `env` took with `${NAME}`, or a file that is the whole value, shows as `***` if it has 8 characters or
 more. It is no protection against a function that prints it in another form, such as in base64.
 
-What a container prints has no call in it, as several may run at once. An application that wants that can write the
+What a container prints has no call in it, as several may run at once, and does not say yet which instance it is from. An application that wants that can write the
 `traceparent` of the request into its line. More than 256 KiB in a minute are not shown.
 
 With a logbook, the lines of functions and roundhouse's own go there too, where those whom a policy lets can search
@@ -385,7 +395,7 @@ is away, up to 4 MiB of lines wait, and the rest are only on standard error.
 ## Plan
 
 1. WebAssembly functions. Working; still to be tested on a Raspberry Pi.
-2. Functions in containers. One instance works; next are several, stopped when nobody calls, and calls out.
+2. Functions in containers. Working, without calls out, which are next.
 3. Packages of source in different languages.
 
 ## License

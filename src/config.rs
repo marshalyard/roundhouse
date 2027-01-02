@@ -137,6 +137,10 @@ pub struct Container {
     pub start_timeout: Duration,
     /// How many calls wait at once.
     pub max_waiting: u32,
+    /// How long an instance goes on without a call.
+    pub idle_after: Duration,
+    /// The most instances, from `concurrency` and `per_instance`.
+    pub instances: u32,
     /// In place of the image's own, if there is one.
     pub command: Vec<String>,
 }
@@ -256,6 +260,7 @@ struct ContainerFile {
     per_instance: Option<u32>,
     start_timeout: Option<String>,
     max_waiting: Option<u32>,
+    idle_after: Option<String>,
     #[serde(default)]
     command: Vec<String>,
 }
@@ -653,7 +658,7 @@ fn function(
         (RuntimeFile::Wasm, code) => Source::Wasm(code),
         (RuntimeFile::Container, Code::Registry(image)) => {
             let settings = raw.container.unwrap_or_default();
-            Source::Container(image, container(check, at, settings))
+            Source::Container(image, container(check, at, settings, limits.concurrency))
         }
         (RuntimeFile::Container, Code::File(_)) => {
             let problem = "has to be an image in a registry with its digest, such as \
@@ -673,17 +678,24 @@ fn function(
     })
 }
 
-fn container(check: &mut Check, at: &str, raw: ContainerFile) -> Container {
-    let start = format!("{at}.container.start_timeout");
-    let usual = Duration::from_secs(10);
-    let start_timeout = check.value(&start, raw.start_timeout, usual, duration);
-    if start_timeout.is_zero() {
-        check.fail(&start, "must be longer than zero");
-    }
+fn container(check: &mut Check, at: &str, raw: ContainerFile, concurrency: u32) -> Container {
+    let mut time = |name: &str, raw, usual| {
+        let field = format!("{at}.container.{name}");
+        let time = check.value(&field, raw, Duration::from_secs(usual), duration);
+        if time.is_zero() {
+            check.fail(&field, "must be longer than zero");
+        }
+        time
+    };
+    let start_timeout = time("start_timeout", raw.start_timeout, 10);
+    let idle_after = time("idle_after", raw.idle_after, 300);
+    let per_instance = raw.per_instance.unwrap_or(1);
     let container = Container {
         port: raw.port.unwrap_or(8080),
-        per_instance: raw.per_instance.unwrap_or(1),
+        per_instance,
         start_timeout,
+        idle_after,
+        instances: concurrency.div_ceil(per_instance.max(1)),
         max_waiting: raw.max_waiting.unwrap_or(32),
         command: raw.command,
     };

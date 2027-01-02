@@ -9,7 +9,7 @@ use telegraph::guard::Guard;
 use telegraph::metrics::Text;
 use telegraph::tenant::parts;
 
-use crate::runtime::Usage;
+use crate::runtime::{Instances, Usage};
 
 /// How a call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,8 @@ struct Counts {
     throttled: u64,
     seconds: Histogram,
     memory: Histogram,
+    /// Of calls that waited for an instance, or could have.
+    waited: Histogram,
     prepare_seconds: f64,
 }
 
@@ -95,6 +97,7 @@ impl Metrics {
             throttled: 0,
             seconds: Histogram::new(SECONDS),
             memory: Histogram::new(MEMORY),
+            waited: Histogram::new(SECONDS),
             prepare_seconds: 0.0,
         });
         counts.prepare_seconds = took.as_secs_f64();
@@ -158,8 +161,14 @@ impl Metrics {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `spans` is how many were sent and dropped, when tracing is on.
-    pub fn render(&self, spans: Option<(u64, u64)>, guard: Option<&Guard>) -> String {
+    /// `spans` is how many were sent and dropped, when tracing is on. `instances` are those of functions
+    /// that have any.
+    pub fn render(
+        &self,
+        spans: Option<(u64, u64)>,
+        guard: Option<&Guard>,
+        instances: &[(&str, Instances)],
+    ) -> String {
         let all = self.all();
         let mut text = Text::default();
         let functions: Vec<_> = all
@@ -217,6 +226,7 @@ impl Metrics {
         for (labels, counts) in &functions {
             counts.memory.render(&mut text, name, labels);
         }
+        render_instances(&mut text, &all, instances);
         let name = "roundhouse_refused_requests_total";
         let help = "Requests that reached no function, by the status answered.";
         text.head(name, "counter", help);
@@ -253,6 +263,55 @@ impl Metrics {
     }
 }
 
+/// What only functions in containers have. Without any, nothing is said.
+fn render_instances(text: &mut Text, all: &All, instances: &[(&str, Instances)]) {
+    if instances.is_empty() {
+        return;
+    }
+    let instances = instances.iter().map(|(key, now)| {
+        let (tenant, name) = parts(key);
+        let labels = format!("tenant=\"{tenant}\",function=\"{name}\"");
+        (*key, labels, now)
+    });
+    let instances: Vec<_> = instances.collect();
+    let name = "roundhouse_instances";
+    text.head(name, "gauge", "Containers of the function, by state.");
+    for (_, labels, now) in &instances {
+        for (state, count) in [
+            ("starting", now.starting),
+            ("busy", now.busy),
+            ("idle", now.idle),
+        ] {
+            text.sample(name, &format!("{labels},state=\"{state}\""), count);
+        }
+    }
+    let name = "roundhouse_starts_total";
+    text.head(name, "counter", "Containers started, by how that went.");
+    for (_, labels, now) in &instances {
+        for (result, count) in [("ok", now.started), ("failed", now.failed)] {
+            text.sample(name, &format!("{labels},result=\"{result}\""), count);
+        }
+    }
+    let name = "roundhouse_start_seconds_total";
+    let help = "How long the starts took that went well, until the container took a connection.";
+    text.head(name, "counter", help);
+    for (_, labels, now) in &instances {
+        text.sample(name, labels, now.start_time.as_secs_f64());
+    }
+    let name = "roundhouse_calls_waiting";
+    text.head(name, "gauge", "Calls that wait for a container.");
+    for (_, labels, now) in &instances {
+        text.sample(name, labels, now.waiting);
+    }
+    let name = "roundhouse_wait_seconds";
+    text.head(name, "histogram", "How long calls waited for a container.");
+    for (key, labels, _) in &instances {
+        if let Some(counts) = all.functions.get(*key) {
+            counts.waited.render(text, name, labels);
+        }
+    }
+}
+
 /// A running call. It is counted when this is dropped, which happens too if the caller leaves.
 pub struct Call<'a> {
     metrics: &'a Metrics,
@@ -265,6 +324,7 @@ pub struct Call<'a> {
 impl Drop for Call<'_> {
     fn drop(&mut self) {
         let ran = self.usage.ran(self.started);
+        let waited = self.usage.waited(self.started);
         let seconds = ran.as_secs_f64();
         #[allow(clippy::cast_precision_loss)]
         let memory = self.usage.peak_memory() as f64;
@@ -275,6 +335,9 @@ impl Drop for Call<'_> {
                 *count += u64::from(*ended == self.ended);
             }
             counts.seconds.add(seconds);
+            if let Some(waited) = waited {
+                counts.waited.add(waited.as_secs_f64());
+            }
             // Containers do not say it of one call.
             if memory > 0.0 {
                 counts.memory.add(memory);

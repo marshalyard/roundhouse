@@ -54,6 +54,7 @@ functions:
   #     per_instance: 1         # calls at once
   #     start_timeout: 10s      # how long a call waits for it
   #     max_waiting: 32         # more get 429
+  #     idle_after: 5m          # without a call, then an instance is stopped
   #     command: [serve]        # default the image's own
 # Functions of others, called at /tenants/shop/functions/resize. Those above are the tenant `default`'s.
 # tenants:

@@ -355,10 +355,12 @@ fn a_container_needs_only_its_image() {
     assert_eq!(settings.per_instance, 1);
     assert_eq!(settings.start_timeout, Duration::from_secs(10));
     assert_eq!(settings.max_waiting, 32);
+    assert_eq!(settings.idle_after, Duration::from_secs(300));
+    assert_eq!(settings.instances, 4);
     assert!(settings.command.is_empty());
 
     let config = ok(&container(
-        ", memory: 8GiB, container: { port: 3000, per_instance: 20, start_timeout: 1m, max_waiting: 5, command: [serve, -v] }",
+        ", memory: 8GiB, concurrency: 50, container: { port: 3000, idle_after: 1h, per_instance: 20, start_timeout: 1m, max_waiting: 5, command: [serve, -v] }",
     )
     .replace("{}", "{ socket: /a.sock, gate: /b.sock }"));
     let turntable = config.turntable.unwrap();
@@ -374,6 +376,9 @@ fn a_container_needs_only_its_image() {
     assert_eq!(settings.per_instance, 20);
     assert_eq!(settings.start_timeout, Duration::from_secs(60));
     assert_eq!(settings.max_waiting, 5);
+    assert_eq!(settings.idle_after, Duration::from_secs(3600));
+    // Two are too few for 50 calls.
+    assert_eq!(settings.instances, 3);
     assert_eq!(settings.command, ["serve", "-v"]);
 }
 
@@ -387,6 +392,7 @@ fn a_container_that_cannot_be_is_refused() {
             "container.start_timeout",
         ),
         (", container: { max_waiting: 0 }", "container.max_waiting"),
+        (", container: { idle_after: 0s }", "container.idle_after"),
         (", container: { user: root }", "user"),
         (", container: { volumes: [/data] }", "volumes"),
         (", memory: 8MiB", "functions.a.memory"),

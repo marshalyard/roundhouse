@@ -252,7 +252,8 @@ impl Turntable {
         });
     }
 
-    async fn remove(&self, id: &str) -> Result<()> {
+    /// Stops an instance and waits for that.
+    pub async fn remove(&self, id: &str) -> Result<()> {
         let session = self.session().await?;
         let path = format!("/v1/instances/{id}");
         // That it is gone, or its session over, is as good.
